@@ -144,7 +144,8 @@ defaults and getters with the limit at 0, so what they throw would have no trace
   other error loses its trace, and neither nested nor asynchronous code can see the 0.
 - **E2** as in effect, a limit that is frozen, or becomes so later, is left alone. So is one that is missing or no number.
 - **E3** `Data.Error` itself is shared with the library and never changed. A class that extends it directly extends
-  `UntracedError`, whose own prototype object is the one additional level.
+  `UntracedError`, whose own prototype object is the one additional level. Anywhere but behind `extends` the name
+  stays, since code could compare it.
 - **E4** the copy is compared with `Data.Error` once, when the first class is made. If they differ, `Data.Error` is used.
 - **E5** `UntracedError` calls `Reflect.construct` and returns the result. With `super()` to the native constructor
   creating an error took 1.6 times as long on node, and with a plain function instead of a class 4 times.

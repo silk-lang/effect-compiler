@@ -120,7 +120,8 @@ one of them interrupts its own fiber through a property getter, the next still r
 Most of the time spent on `new NotAllowed({ id })` goes into recording a stack trace. With `--untraced-errors`, which is
 off by default and named after `Effect.fnUntraced`, errors of these classes record none:
 
-- classes made with `Data.TaggedError`, `Data.Error`, `Schema.TaggedError` or `Schema.Error` in the compiled files
+- classes made with `Data.TaggedError`, `Schema.TaggedError` or `Schema.Error` in the compiled files, and classes there
+  with `extends Data.Error`
 - classes that extend one of those in any file, with `extends` or `.extend`
 
 What you lose is the place where such an error was created. `error.stack` holds only the first line, the name and
@@ -136,10 +137,22 @@ error is created, such as the rejection of invalid fields. Getters, checks and d
   `sourceURL` are missing
 
 The option needs the runtime helper, so it does nothing for effect 4.0.0 to 4.2.1. An error keeps its trace if its class
-comes from a package or a file with `@effect-compiler off`, if its argument has an own property `__proto__`, or if
-`Error.stackTraceLimit` cannot be changed.
+comes from a package or a file with `@effect-compiler off` or gets `Data.Error` in another way, as in
+`mixin(Data.Error)`, if its argument has an own property `__proto__`, or if `Error.stackTraceLimit` cannot be changed.
 
-BENCH
+CPU time against the same compiled code without the option, as the median of 7 runs in alternation on a busy machine:
+
+| | Node.js | Bun |
+| --- | --- | --- |
+| Create an error of `Data.TaggedError` | 7.2x faster | 1.3x |
+| Create an error of `Schema.TaggedError` | 7.9x | 1.3x |
+| Create one, fail with it and catch it by its tag | 6.2x | within the noise |
+| Small shop, about 6 typed errors per run | 1.3x, from 0.9x to 2.0x | within the noise |
+
+Three other programs with at most 3 typed errors per run showed no difference beyond the noise. The short traces that
+`Effect.fn` and `Effect.withSpan` record for their spans are not affected. In one of these programs they were 400 of
+460 traces.
+
 ## Limits
 
 - Everything described here applies to effect 4.2.2. The version is looked up for each directory the way Node resolves
