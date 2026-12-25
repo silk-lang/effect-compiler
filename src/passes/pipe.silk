@@ -670,7 +670,7 @@ static if (Build.isTest) {
     pub expected: str<'static>,
   }
 
-  const PRELUDE: str = "import { Effect, flow, Option, pipe, Schema } from 'effect'\n"
+  const PRELUDE: str = "import { Data, Effect, flow, Option, pipe, Schema } from 'effect'\n"
   "import { Imported } from './other.mjs'\n"
   "const User = Schema.Struct({}), names = ['a'], f = (x) => x, load = () => Effect.void\n"
   "let u, late\n"

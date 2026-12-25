@@ -48,6 +48,7 @@ directory as a whole. Compile a package on its own to publish it.
 | `--copy` | Also copy files that are not compiled |
 | `--copy-unparsed` | Copy JavaScript files with syntax errors instead of failing. TypeScript always fails |
 | `--relaxed-scheduling` | Also combine operations, which moves the points where long-running fibers yield to each other |
+| `--untraced-errors` | Create typed errors without stack traces, see [below](#errors-without-stack-traces) |
 | `--explain` | Print each rewrite, each rejected one with the reason, and totals |
 | `-c`, `--check` | Compile without writing anything |
 | `-j`, `--jobs N` | Worker threads, one per core by default |
@@ -114,6 +115,31 @@ as before. Besides that, two more things can be told apart. `Effect.exit(Effect.
 `Exit` object with the same value for each run. And a fiber is not interrupted between callbacks that became one, so if
 one of them interrupts its own fiber through a property getter, the next still runs.
 
+### Errors without stack traces
+
+Most of the time spent on `new NotAllowed({ id })` goes into recording a stack trace. With `--untraced-errors`, which is
+off by default and named after `Effect.fnUntraced`, errors of these classes record none:
+
+- classes made with `Data.TaggedError`, `Data.Error`, `Schema.TaggedError` or `Schema.Error` in the compiled files
+- classes that extend one of those in any file, with `extends` or `.extend`
+
+What you lose is the place where such an error was created. `error.stack` holds only the first line, the name and
+message, and so do logs, `Cause.pretty`, error reporters and the output for an uncaught error. The span and
+`Effect.fn` frames that effect adds to a cause stay. If you debug typed errors by their traces, leave the option off.
+
+Everything else keeps its trace: defects, plain `Error`s, the library's own errors, and whatever is thrown while a typed
+error is created, such as the rejection of invalid fields. Getters, checks and defaults run with the usual
+`Error.stackTraceLimit`. Two details differ besides `stack`:
+
+- a class that extends `Data.Error` directly has one more, empty object in the prototype chain of its instances
+- on Bun the first line starts with the name of the error, where Bun writes `Error`, and `line`, `column` and
+  `sourceURL` are missing
+
+The option needs the runtime helper, so it does nothing for effect 4.0.0 to 4.2.1. An error keeps its trace if its class
+comes from a package or a file with `@effect-compiler off`, if its argument has an own property `__proto__`, or if
+`Error.stackTraceLimit` cannot be changed.
+
+BENCH
 ## Limits
 
 - Everything described here applies to effect 4.2.2. The version is looked up for each directory the way Node resolves

@@ -18,6 +18,9 @@ const SPEC = static {
   |> cli.opt(.relaxedScheduling, {
     .longName = "relaxed-scheduling", .help = "Also combine operations, which moves the points where fibers yield to each other"
   })
+  |> cli.opt(.untracedErrors, {
+    .longName = "untraced-errors", .help = "Create the errors of Data.TaggedError, Schema.TaggedError and their like without stack traces"
+  })
   |> cli.opt(.verbatimImports, {
     .longName = "verbatim-imports", .help = "Keep every import not marked `type`, as verbatimModuleSyntax does"
   })

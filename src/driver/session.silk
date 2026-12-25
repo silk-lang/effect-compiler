@@ -40,6 +40,7 @@ pub struct Request {
   pub copy: bool,
   pub copyUnparsed: bool,
   pub relaxedScheduling: bool,
+  pub untracedErrors: bool,
   pub verbatimImports: bool,
   pub explain: bool,
   pub check: bool,
@@ -149,7 +150,9 @@ fn putLimits(out: &mut ByteBuf, folder: &Folder) {
   var version = folder.version.asStr()
   if (folder.opts.helper) return
   if (!folder.opts.typesOnly) {
-    put(out, "generators are not compiled to step functions, because the runtime helper was not verified with effect ")
+    put(out, "generators are not compiled to step functions")
+    if (folder.opts.untracedErrors) put(out, " and errors keep their stack traces")
+    put(out, ", because the runtime helper was not verified with effect ")
     put(out, version)
     return
   }
@@ -237,9 +240,10 @@ fn copyOthers(a: AllocRef, p: &Project, tree: &Tree) -> usize {
   return failed
 }
 
-fn writeHelper(a: AllocRef, p: &Project, home: str) -> Result<bool, FsError> {
+fn writeHelper(a: AllocRef, p: &Project, folder: &Folder) -> Result<bool, FsError> {
+  var home = folder.home.asStr()
   var text = ByteBuf.new(a)
-  helper.source(&mut text)
+  helper.source(&mut text, folder.opts.untracedErrors)
   var file = join(a, home, helper.FILE_NAME)
   if (p.sourceMap) {
     var map = ByteBuf.new(a)
@@ -281,7 +285,7 @@ fn writeHelpers(a: AllocRef, p: &Project, isNeeded: &Vec<bool>) -> usize {
         if (other == home) continue
         forwardHelper(a, p, home, other)
       },
-      .None => writeHelper(a, p, home),
+      .None => writeHelper(a, p, p.folders.at(i)),
     }
     if let .Err(e) = written {
       failed++
@@ -448,7 +452,9 @@ pub fn run(sync: SyncAllocRef, req: &Request) -> i32 {
   var tree = discover.walk(a, root.asStr(), &excluded)
   reportSkipped(a, &tree)
   if (req.sourceMap) dropReplacedMaps(a, &mut tree)
-  var base: Options = { .relaxedScheduling = req.relaxedScheduling, .verbatimImports = req.verbatimImports }
+  var base: Options = {
+    .relaxedScheduling = req.relaxedScheduling, .untracedErrors = req.untracedErrors, .verbatimImports = req.verbatimImports
+  }
   var folders = foldersOf(a, root.asStr(), &tree.packages, req.effectVersion, base)
   if (!targetsAreDistinct(a, req, &tree, &folders)) return BAD_REQUEST
   return compile(sync, req, root, outDir, &mut tree, folders, start)

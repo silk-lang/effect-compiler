@@ -81,6 +81,7 @@ fn slotOf(p: &Project, folder: &Folder, rel: str, source: str, mapSource: str) -
   name.writeLenPrefixed(p.root.asBytes())
   name.writeLenPrefixed(rel)
   name.writeByte(folder.opts.relaxedScheduling ? 1 : 0)
+  name.writeByte(folder.opts.untracedErrors ? 1 : 0)
   name.writeByte(folder.opts.verbatimImports ? 1 : 0)
   name.writeByte(p.sourceMap ? 1 : 0)
   name.writeByte(p.explain ? 1 : 0)

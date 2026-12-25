@@ -35,6 +35,7 @@ struct Suite {
   /// Where the sources are, with a slash at the end.
   fixtures: str<'static>,
   relaxedScheduling: bool,
+  untracedErrors: bool,
   isolated: bool,
   /// Give the helper a wrong name for a private member of effect, which makes
   /// it use the form that needs none.
@@ -45,6 +46,7 @@ const SUITES: []const Suite = {
   { .name = "exact/", .fixtures = "fixtures/" },
   { .name = "fallback/", .fixtures = "fixtures/", .unknownEffect = true },
   { .name = "relaxed/", .fixtures = "fixtures/relaxed/", .relaxedScheduling = true },
+  { .name = "untraced/", .fixtures = "fixtures/untraced/", .untracedErrors = true },
   { .name = "isolated/", .fixtures = "fixtures/isolated/", .isolated = true },
 }
 
@@ -121,7 +123,7 @@ fn write(b: &Bench, file: str, text: str) {
 
 fn writeHelper(b: &Bench, suite: &Suite) {
   var text = ByteBuf.new(b.a)
-  helper.source(&mut text)
+  helper.source(&mut text, suite.untracedErrors)
   var file = concat(b.a, [_]str { COMPILED, suite.name, helper.FILE_NAME }[..])
   if (!suite.unknownEffect) {
     write(b, file.asStr(), text.asStr())
@@ -142,7 +144,9 @@ fn compileFixture(b: &Bench, suite: &Suite, name: str) {
   match compileSource(b.a, {
     .source = source.asStr(),
     .lang = lang,
-    .opts = { .helper = true, .relaxedScheduling = suite.relaxedScheduling },
+    .opts = {
+      .helper = true, .relaxedScheduling = suite.relaxedScheduling, .untracedErrors = suite.untracedErrors
+    },
     .helperSpecifier = specifier.asStr(),
   }) {
     .Ok(made) => {

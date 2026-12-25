@@ -15,6 +15,7 @@ import passes.match_
 import passes.option
 import passes.pipe
 import passes.strip
+import passes.untraced
 import sema.api
 import sema.scope
 import sema.scope { Scopes }
@@ -78,6 +79,7 @@ fn optimize(cx: &mut Cx) {
   hoist.run(cx)
   if (cx.opts.relaxedScheduling) fuse.run(cx)
   pipe.run(cx)
+  if (cx.opts.untracedErrors) untraced.run(cx)
 }
 
 /// Why the passes must leave the whole file alone, or an empty string.
@@ -89,19 +91,23 @@ fn exemption(src: str, scopes: &Scopes, opts: &Options) -> str<'static> {
 }
 
 /// The import of the helper follows the first that loads `effect/Effect`, which the helper imports too.
-/// Any earlier and effect would run before modules the file imports first, such as a polyfill.
+/// Any earlier and effect would run before modules the file imports first, such as a polyfill. A file that
+/// only loads other modules of effect, for its error classes, imports the helper last.
 fn helperAnchor(cx: &Cx) -> NodeId {
+  var last = NONE
   if let .Program { body } = cx.ast.node(cx.ast.root) {
     for (var i = 0u32; i < body.len; i++) {
       var id = cx.ast.item(body, i)
       if let .Import { source, .. } = cx.ast.node(id) {
         var text = cx.text(source)
         var path = text[1..text.len - 1]
-        if ((path == "effect" || path == "effect/Effect") && !cx.rw.isErased(id)) return id
+        if (cx.rw.isErased(id)) continue
+        if (path == "effect" || path == "effect/Effect") return id
+        last = id
       }
     }
   }
-  return NONE
+  return last
 }
 
 /// Whether the file starts with the directive `"use strict"` or has no code.

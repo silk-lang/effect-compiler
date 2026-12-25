@@ -1,0 +1,104 @@
+//! `--untraced-errors`: every call that makes an error class goes through `$fx.untraced`, so that
+//! creating an instance records no stack trace. The call is changed and not the class that extends its
+//! result, so where that class is and how it is written does not matter.
+import std.text { endsWith, findStr, trimAscii }
+import passes.cx { Cx }
+import sema.api { apiOf, callOf, isApi, isDecorator, unwrap }
+import sema.values { isSteadyName }
+import syntax.ast { NONE, NodeId }
+test import passes.cx { Options }
+test import passes.pipe { expectRewritesWith }
+
+/// What `id` was evaluated from: the initialiser if it is a constant of this file.
+fn definitionOf(cx: &Cx, id: NodeId) -> NodeId {
+  var at = unwrap(cx.ast, id)
+  if let .Ident = cx.ast.node(at) {
+    if (!isSteadyName(cx.apis, at)) return at
+    var s = cx.scopes.info(cx.scopes.symbol(at))
+    if (s.decl == NONE) return at
+    if let .Declarator { target, init, .. } = cx.ast.node(s.decl) {
+      if (target == s.name && init != NONE) return unwrap(cx.ast, init)
+    }
+  }
+  return at
+}
+
+/// `Schema.Error("A")` and `Schema.TaggedError()` make a function that makes the class.
+fn makesFactory(cx: &Cx, id: NodeId) -> bool {
+  return match callOf(cx.apis, definitionOf(cx, id)) {
+    .Some(call) => isApi(cx.apis, &call.api, .Schema, "Error") || isApi(cx.apis, &call.api, .Schema, "TaggedError"),
+    .None => false,
+  }
+}
+
+/// The expression in `id` that is a new error class, or `Data.Error` where a class extends it.
+fn errorClassIn(cx: &Cx, id: NodeId) -> NodeId {
+  match cx.ast.node(id) {
+    .Call { optional, callee, .. } => {
+      if (optional || isDecorator(cx.apis, id)) return NONE
+      var isClass = match callOf(cx.apis, id) {
+        .Some(call) => isApi(cx.apis, &call.api, .Data, "TaggedError"),
+        .None => makesFactory(cx, callee),
+      }
+      return isClass ? id : NONE
+    },
+    .Class { superClass, .. } => {
+      if let .Some(api) = apiOf(cx.apis, superClass) {
+        if (isApi(cx.apis, &api, .Data, "Error")) return unwrap(cx.ast, superClass)
+      }
+      return NONE
+    },
+    _ => { return NONE },
+  }
+  return NONE
+}
+
+/// A comment such as `/*#__PURE__*/` stands before `id`. It would only cover the call around it, and
+/// bundlers would keep the class.
+fn isMarkedPure(cx: &Cx, id: NodeId) -> bool {
+  var before = trimAscii(cx.src[..cx.ast.start(id)])
+  if (!endsWith(before, "__*/") && !endsWith(before, "__ */")) return false
+  return !Type.isVariant(&findStr(before, "__PURE__", before.len < 14 ? 0 : before.len - 14), .None)
+}
+
+pub fn run(cx: &mut Cx) {
+  for (var i = 0u32; i < cx.ast.len(); i++) {
+    var id = errorClassIn(cx, i)
+    if (id == NONE) continue
+    if (!cx.opts.helper) {
+      cx.skipped("untraced", id, "the runtime helper was not verified with this version of effect")
+      continue
+    }
+    var f = cx.frag()
+    f.code("$fx.untraced(")
+    if (isMarkedPure(cx, id)) f.str("/* @__PURE__ */ ")
+    f.inner(id)
+    f.str(")")
+    // `extends` takes a call as it takes a name.
+    if (!cx.rw.replace(id, id == i ? .Call : .Primary, f)) continue
+    cx.rw.needsHelper = true
+    cx.optimized("untraced", id, "errors of this class record no stack trace")
+  }
+}
+
+test "every place that makes an error class is covered, and nothing else" {
+  var opts: Options = { .helper = true, .untracedErrors = true }
+  expectRewritesWith(opts, run, {
+    { "class extends Data.TaggedError('A') {}", "class extends $fx.untraced(Data.TaggedError('A')) {}" },
+    { "class extends Data.Error {}", "class extends $fx.untraced(Data.Error) {}" },
+    {
+      "Schema.TaggedError('i')('A', { a: Data.TaggedError })", "$fx.untraced(Schema.TaggedError('i')('A', { a: Data.TaggedError }))"
+    },
+    {
+      "() => { const make = Schema.Error('A'); return make({}) }", "() => { const make = Schema.Error('A'); return $fx.untraced(make({})) }"
+    },
+    {
+      "/*#__PURE__*/ Data.TaggedError('A')", "/*#__PURE__*/ $fx.untraced(/* @__PURE__ */ Data.TaggedError('A'))"
+    },
+    // Instances of the library's own class, other classes, and what only looks like a call for a class.
+    { "new Data.Error(Data.Error)" },
+    { "class extends Error {}" },
+    { "Schema.Class('A')({}).extend('B')({})" },
+    { "Schema.TaggedError()" },
+  })
+}
