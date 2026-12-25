@@ -441,6 +441,20 @@ fn lowerVarDecl(b: &mut Body, kind: VarKind, decls: List) {
   }
 }
 
+/// In `catch (e) { var e = 1 }` the initialiser assigns the parameter, not the variable.
+fn isCatchParam(b: &Body, name: NodeId) -> bool {
+  var child = name
+  while (child != NONE && child != b.func) {
+    var at = b.scopes.parent(child)
+    if (at == NONE) return false
+    if let .Try { param, handler, .. } = b.ast.node(at) {
+      if (handler == child && param != NONE && b.scopes.symbol(param) != NONE && b.text(param) == b.text(name)) return true
+    }
+    child = at
+  }
+  return false
+}
+
 fn declareVar(b: &mut Body, declarator: NodeId) {
   var names = Vec<NodeId>.new(b.alloc)
   match b.ast.node(declarator) {
@@ -448,6 +462,7 @@ fn declareVar(b: &mut Body, declarator: NodeId) {
     _ => {},
   }
   for (var i = 0usize; i < names.len(); i++) {
+    if (isCatchParam(b, *names.at(i))) b.fail("a `var` that has the name of a caught error")
     var symbol = b.scopes.symbol(*names.at(i))
     if (b.lookup(symbol) != NONE) continue
     _ = b.declare(.Var, symbol, 0)

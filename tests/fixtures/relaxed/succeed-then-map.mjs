@@ -7,3 +7,4 @@ console.log(jobs.map((job) => Effect.runSync(job)).join())
 let calls = 0
 const id = Effect.succeed("id-").pipe(Effect.map((prefix) => prefix + ++calls))
 console.log(calls, Effect.runSync(id), Effect.runSync(id))
+console.log(Effect.runSync(Effect.sync(() => 1).pipe(Effect.asVoid, Effect.map((undefined) => "ok " + undefined))))

@@ -391,7 +391,7 @@ impl Plan {
     for (var i = 0usize; i < kids.len(); i++) {
       var kid = *kids.at(i)
       if (kid == NONE) continue
-      self.node(b, kid, kid == value ? { c.op, true, false } : c)
+      self.node(b, kid, { c.op, true, kid == value ? false : c.ownThis })
     }
   }
 
@@ -630,7 +630,7 @@ impl Plan {
       if (cell.region == NONE) continue
       var home = *self.homes.at(i)
       var declared = cell.kind == .Param ? NONE : self.segmentOf(cell.decl)
-      if (home != .Slot && declared != NONE) self.declareName(declared, cell.region)
+      if ((home != .Slot || cell.statement != NONE) && declared != NONE) self.declareName(declared, cell.region)
       if (home == .Name) continue
       var done = NONE
       for (var r = self.uses.at(i).first; r != NONE; r = self.refs.at(r).next) {

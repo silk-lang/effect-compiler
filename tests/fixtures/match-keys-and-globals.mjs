@@ -10,3 +10,5 @@ const any = (x) => Match.value(x).pipe(Match.whenOr((n) => { seen.push(n); retur
 console.log(any(1), seen.join())
 const fallback = (v) => Match.value(v).pipe(Match.orElse((h) => h.fn))()
 console.log(fallback({ fn() { return this === undefined } }))
+const always = Match.type().pipe(Match.orElse((user) => { return { user } }))
+console.log(JSON.stringify(always(1)))

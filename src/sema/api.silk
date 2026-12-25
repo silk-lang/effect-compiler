@@ -1090,6 +1090,7 @@ fn isClosedName(x: &Apis, id: NodeId) -> bool {
     return s.writes == 0 && oneOf(x.ast.text(x.src, id), CONSTANTS[..])
   }
   if (!isConstant(x.scopes, sym) || !isModuleLevel(x.scopes, sym)) return false
+  if (!isInitialized(x.ast, x.scopes, sym, id)) return false
   return s.kind == .Func || s.kind == .Var || s.kind == .Let || s.kind == .Const
 }
 

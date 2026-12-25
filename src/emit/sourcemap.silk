@@ -208,19 +208,7 @@ impl<'a> Mapper<'a> {
     }
   }
 
-  /// Where the piece at `i` comes from. Declarations appended to the module have
-  /// no place of their own, so they take that of the next copied piece, which
-  /// starts at `next` or after `i`.
-  fn origin(self: &Self, segments: &[Segment], i: usize, next: &mut usize) -> u32 {
-    var src = segments[i].src
-    if (@cast<usize>(src) < self.source.len) return src
-    if (*next <= i) *next = i + 1
-    while (*next < segments.len && !segments[*next].copied) *next = *next + 1
-    return *next < segments.len ? segments[*next].src : src
-  }
-
   fn file(self: &mut Self, segments: &[Segment]) {
-    var next = 0usize
     var first = segments.len > 0 ? @cast<usize>(segments[0].out) : self.code.len
     for (var i = 0usize; i < first; i++) self.advance(i)
     for (var k = 0usize; k < segments.len; k++) {
@@ -230,8 +218,7 @@ impl<'a> Mapper<'a> {
       if (seg.copied) {
         self.copied(start, end, @cast<usize>(seg.src))
       } else {
-        var src = self.origin(segments, k, &mut next)
-        self.generated(start, end, src)
+        self.generated(start, end, seg.src)
       }
     }
   }

@@ -3,7 +3,7 @@
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
-import std.text { startsWith }
+import std.text { findStr, startsWith }
 import base.util { push, put }
 import emit.rewrite { Frag, Piece, Prec, Rewrites }
 import syntax.ast { Ast, BinOp, FN_ARROW, FN_EXPR_BODY, NONE, NodeId }
@@ -128,7 +128,7 @@ fn placePrec(ast: &Ast, parent: NodeId, id: NodeId, outer: Prec) -> Prec {
 
 /// The expression `text` would be something else as a statement or arrow body. That
 /// may hide behind a comment.
-fn needsShield(text: str) -> bool {
+pub fn needsShield(text: str) -> bool {
   if (text.len == 0) return false
   if (text[0] == '{' || text[0] == '/') return true
   var end = 0usize
@@ -330,7 +330,21 @@ impl<'a> Printer<'a> {
       if (id == self.ast.root && self.rw.needsHelper && kid == self.helper.after) self.importHelper(at)
       if (self.rw.has(kid) && self.out.len() == before) at = self.closeGap(at)
     }
-    self.copy(at, span.end)
+    if (id == self.ast.root) self.footer(at, span.end)
+    else self.copy(at, span.end)
+  }
+
+  /// Copies what follows the last statement. A comment that names the map of the source would be wrong
+  /// for output that differs.
+  fn footer(self: &mut Self, start: u32, end: u32) {
+    var rest = self.src[start..end]
+    var from = match findStr(rest, "//# sourceMappingURL=", 0) { .Some(i) => i, .None => rest.len }
+    var to = from
+    while (to < rest.len && !endsLine(rest[to])) to++
+    // In a block comment the line may hold its end.
+    if let .Some(_) = findStr(rest[from..to], "*/", 0) { to = from }
+    self.copy(start, start + @cast<u32>(from))
+    self.copy(start + @cast<u32>(to), end)
   }
 
   /// Adds a byte in front of output from the offset and segment on.
@@ -387,6 +401,46 @@ impl<'a> Printer<'a> {
     if (next < self.src.len && !endsLine(self.src[next])) put(&mut self.out, "\n")
   }
 
+  /// Offset of the last byte that is no blank, for text that has no place of its own. Tools drop a
+  /// position past the last line.
+  fn lastPlace(self: &Self) -> u32 {
+    var at = self.src.len
+    while (at > 0 && (isBlank(self.src[at - 1]) || endsLine(self.src[at - 1]))) at--
+    return @cast<u32>(at > 0 ? at - 1 : 0)
+  }
+
+  /// Gives generated text of the declaration at `marks` a place in its own function. Text on the line of
+  /// a piece that follows, as in `$fx.each(rows)`, belongs to that piece, other text to the piece before.
+  fn place(self: &mut Self, marks: usize) {
+    var none = @cast<u32>(self.src.len)
+    var made = Vec<Segment>.new(self.alloc)
+    for (var i = marks; i < self.segments.len(); i++) push<Segment>(&mut made, *self.segments.at(i))
+    self.segments.truncate(marks)
+    var before = none
+    var next = 0usize
+    var line = 0u32 // where the line of the piece at `next` starts
+    for (var i = 0usize; i < made.len(); i++) {
+      var seg = *made.at(i)
+      if (seg.src != none) {
+        before = seg.src
+        push<Segment>(&mut self.segments, seg)
+        continue
+      }
+      if (next <= i) {
+        next = i + 1
+        while (next < made.len() && made.at(next).src == none) next++
+        line = next < made.len() ? made.at(next).out : @cast<u32>(self.out.len())
+        while (line > seg.out && !endsLine(self.out.asStr()[line - 1])) line--
+      }
+      var after = next < made.len() ? made.at(next).src : before
+      if (after == none) after = self.lastPlace()
+      if (before == none) before = after
+      if (seg.out < line) push<Segment>(&mut self.segments, { seg.out, before, false })
+      var end = i + 1 < made.len() ? made.at(i + 1).out : @cast<u32>(self.out.len())
+      if (end > line) push<Segment>(&mut self.segments, { seg.out > line ? seg.out : line, after, false })
+    }
+  }
+
   /// Prints the whole file, then the declarations passes appended.
   pub fn file(self: &mut Self) {
     var end = @cast<u32>(self.src.len)
@@ -394,9 +448,11 @@ impl<'a> Printer<'a> {
     var rw = self.rw
     for (var i = 0usize; i < rw.tail.len(); i++) {
       put(&mut self.out, "\n")
+      var marks = self.segments.len()
       self.frag(rw.tail.at(i), end)
+      self.place(marks)
     }
-    if (rw.tail.len() > 0) put(&mut self.out, "\n")
+    if (rw.tail.len() > 0) self.text("\n", self.lastPlace())
   }
 }
 

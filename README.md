@@ -92,6 +92,9 @@ These may differ:
   engine errors quote source text, which differs in compiled code
 - on Bun, when and how often an object used as computed key next to a `yield*` is converted to a string. Compiled
   code does it as node does
+- when destructured and default parameters of `Effect.fn` and `Effect.fnUntraced` are read, if the fiber lets others
+  run between the call and the first statement of the body: after that instead of before it. If reading them throws,
+  later points where the fiber yields can move by one operation
 - on Bun, recursion that would overflow the stack can run without end instead when it passes through a compiled
   matcher or `Option` pipeline, since Bun turns the last call of a function into a jump
 - how long memory is held: a parameter that a generator reassigns keeps its first value for as long as the effect is
@@ -126,6 +129,8 @@ one of them interrupts its own fiber through a property getter, the next still r
 - Output for `.cts` files starts with `"use strict"`, as TypeScript writes it.
 - `.cts` files with `import` or `export` declarations are errors, since converting them to CommonJS is not
   supported. `.cjs` files are not compiled; use `--copy`.
+- Source maps of the input are not followed. With `--source-map`, maps lead to the files the compiler read. Without
+  it, a changed file loses the comment that names its old map.
 - Parameter decorators are errors. Other decorators are kept as written, so the runtime or a later build step has to
   support them.
 - Relative paths outside imports, such as `new URL("./worker.ts", import.meta.url)`, are not renamed.

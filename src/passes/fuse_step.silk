@@ -10,7 +10,7 @@ import base.util { push, put }
 import emit.rewrite { Frag, Prec }
 import passes.cx { Cx }
 import passes.pipe { isAllocation }
-import sema.api { ApiCall, apiOf, callOf, combinator, isApi, isGlobalFree, isHarmless, unwrap }
+import sema.api { ApiCall, apiOf, callOf, combinator, isApi, isHarmless, unwrap }
 import sema.values { ignoresReceiver, isSteady }
 import syntax.ast { FN_ARROW, FN_ASYNC, FN_DECL, FN_GENERATOR, NONE, NodeId }
 
@@ -302,7 +302,7 @@ impl Writer {
   /// The value is undefined from here on, as is the result of a function that ends.
   fn clear(self: &mut Self, cx: &Cx, isLast: bool) {
     self.value = ByteBuf.new(cx.alloc)
-    put(&mut self.value, isGlobalFree(cx.apis, "undefined", self.place) ? "undefined" : "void 0")
+    put(&mut self.value, "void 0")
     self.returned = isLast
   }
 

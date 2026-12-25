@@ -1,5 +1,6 @@
 //! One run of the compiler over a project directory.
 import std.collections { ByteBuf, Vec }
+import std.collections.hashmap { HashMap }
 import std.collections.slice
 import std.fs
 import std.fs { FsError }
@@ -90,6 +91,25 @@ fn planCode(a: AllocRef, planned: &mut Vec<Planned>, from: str, to: ByteBuf, sou
   var map = copyOf(a, to.asStr())
   put(&mut map, ".map")
   plan(a, planned, from, map.asStr())
+}
+
+/// Leaves out maps of the source files that a new map replaces.
+fn dropReplacedMaps(a: AllocRef, tree: &mut Tree) {
+  var made = HashMap<str, bool>.new(a)
+  var paths = Vec<ByteBuf>.new(a)
+  for (var i = 0usize; i < tree.sources.len(); i++) {
+    var to = ByteBuf.new(a)
+    specifiers.putOutputPath(&mut to, tree.sources.at(i).asStr())
+    put(&mut to, ".map")
+    push<ByteBuf>(&mut paths, to)
+  }
+  for (var i = 0usize; i < paths.len(); i++) _ = made.insert(paths.at(i).asStr(), true)
+  var kept = Vec<ByteBuf>.new(a)
+  for (var i = 0usize; i < tree.others.len(); i++) {
+    var rel = tree.others.at(i).asStr()
+    if (Type.isVariant(&made.get(&rel), .None)) push<ByteBuf>(&mut kept, copyOf(a, rel))
+  }
+  tree.others = kept
 }
 
 /// Reports files that would overwrite each other. True when there are none.
@@ -193,7 +213,7 @@ fn copyFile(a: AllocRef, p: &Project, rel: str) -> Result<bool, FsError> {
   var from = join(a, p.root.asStr(), rel)
   var meta = try fs.stat(a, from.asStr())
   var data = try fs.readFile(a, from.asStr())
-  return output.write(a, p.outDir.asStr(), rel, data.asStr(), meta.mode)
+  return output.writeFrom(a, p.outDir.asStr(), rel, data.asStr(), from.asStr(), meta.mode)
 }
 
 fn complainAbout(a: AllocRef, what: str, subject: str, e: FsError) {
@@ -427,6 +447,7 @@ pub fn run(sync: SyncAllocRef, req: &Request) -> i32 {
   exclude(a, &mut excluded, root.asStr(), req.cacheDir)
   var tree = discover.walk(a, root.asStr(), &excluded)
   reportSkipped(a, &tree)
+  if (req.sourceMap) dropReplacedMaps(a, &mut tree)
   var base: Options = { .relaxedScheduling = req.relaxedScheduling, .verbatimImports = req.verbatimImports }
   var folders = foldersOf(a, root.asStr(), &tree.packages, req.effectVersion, base)
   if (!targetsAreDistinct(a, req, &tree, &folders)) return BAD_REQUEST

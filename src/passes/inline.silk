@@ -7,7 +7,7 @@
 import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import base.util { push, put }
-import emit.printer { precOf }
+import emit.printer { needsShield, precOf }
 import emit.rewrite { Frag, Prec }
 import passes.cx { Cx }
 import sema.api {
@@ -654,6 +654,21 @@ fn takeProperties(cx: &mut Cx, func: NodeId, body: NodeId, props: List, arg: &Va
   return true
 }
 
+/// The result of a function as a value. `return { a }` needs no parentheses, but what it
+/// replaces may be an arrow body or the start of a statement.
+fn resultValue(cx: &Cx, body: NodeId) -> Value {
+  var v = nodeValue(cx, body)
+  var text = cx.text(body)
+  if (text[0] == '/' || !needsShield(text)) return v
+  var f = cx.frag()
+  f.str("(")
+  f.expr(body, .Seq)
+  f.str(")")
+  var shielded = textValue(f, .Primary)
+  shielded.isProperty = v.isProperty
+  return shielded
+}
+
 /// The value of the arrow function `func` called with `arg`, or None when the
 /// function has to stay.
 fn open(cx: &mut Cx, func: NodeId, arg: Option<&Value>) -> Option<Value> {
@@ -672,12 +687,12 @@ fn open(cx: &mut Cx, func: NodeId, arg: Option<&Value>) -> Option<Value> {
     .Some(v) => v,
     .None => {
       if (params.len > 0) return .None
-      return .Some(nodeValue(cx, body))
+      return .Some(resultValue(cx, body))
     },
   }
   if (params.len == 0) {
     if (!value.atom) return .None
-    return .Some(nodeValue(cx, body))
+    return .Some(resultValue(cx, body))
   }
   var param = NONE
   if let .Param { target, init, .. } = cx.ast.node(cx.ast.item(params, 0)) {
@@ -696,7 +711,7 @@ fn open(cx: &mut Cx, func: NodeId, arg: Option<&Value>) -> Option<Value> {
     _ => {},
   }
   if (!taken) return .None
-  return .Some(nodeValue(cx, body))
+  return .Some(resultValue(cx, body))
 }
 
 fn putCallee(cx: &Cx, out: &mut Frag, f: &Value) {

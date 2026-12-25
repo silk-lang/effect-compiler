@@ -5,7 +5,7 @@ import base.util { push }
 import emit.rewrite { Frag }
 import passes.cx { Cx }
 import passes.ts.declarations { Declarations, isErased }
-import passes.ts.text { addSpan, copyWithout, eraseLines, skipToken, statementOf, statementsOf }
+import passes.ts.text { addSpan, copyWithout, eraseLines, skipToken, statementOf, statementsOf, wordEnd }
 import sema.scope { SymbolId }
 import syntax.ast { EraseKind, List, NONE, NodeId, Span }
 import syntax.ident { isWordByte }
@@ -21,13 +21,6 @@ owned struct Uses<'a> {
   /// See `collectTypeKeys`. Found when first asked for: few files need them.
   typeKeys: HashSet<str>,
   hasTypeKeys: bool,
-}
-
-/// Offset after the identifier at `at`.
-fn wordEnd(src: str, at: u32) -> u32 {
-  var end = at
-  while (isWordByte(byteAt(src, end))) end++
-  return end
 }
 
 /// Whether `name` occurs in the range as a whole identifier.

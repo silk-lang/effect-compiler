@@ -5,6 +5,7 @@ import base.util { push }
 import emit.rewrite { Frag }
 import passes.cx { Cx }
 import syntax.ast { List, NONE, NodeId, Span }
+import syntax.ident { isWordByte }
 import syntax.trivia { byteAt, skipTrivia, terminatorAt }
 
 /// Offset after the token `c` when it is the next one, else `from`.
@@ -130,4 +131,11 @@ pub fn statementsOf(cx: &Cx, id: NodeId) -> List {
 
 pub fn addSpan(v: &mut Vec<Span>, start: u32, end: u32) {
   if (start < end) push<Span>(v, { start, end })
+}
+
+/// Offset after the identifier at `at`.
+pub fn wordEnd(src: str, at: u32) -> u32 {
+  var end = at
+  while (isWordByte(byteAt(src, end))) end++
+  return end
 }

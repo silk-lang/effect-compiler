@@ -6,7 +6,7 @@ import emit.rewrite { Prec }
 import passes.cx { Cx }
 import passes.ts.classes
 import passes.ts.containers
-import passes.ts.declarations { Declarations }
+import passes.ts.declarations { Declarations, exporterOf }
 import passes.ts.modules
 import passes.ts.text { addSpan, copyWithout, hasNewline, keepLines, skipToken }
 import syntax.ast { EraseKind, FN_ARROW, FN_ASYNC, List, NONE, NodeId, Span }
@@ -44,11 +44,23 @@ fn endsStatement(src: str, end: u32) -> bool {
   return (c == '(' || c == '[' || c == '`') && gap.newline
 }
 
+/// The type is the end of `export const a = b as T` in a namespace, which is printed as an
+/// assignment with a semicolon of its own.
+fn endsExport(cx: &Cx, id: NodeId) -> bool {
+  var end = cx.ast.end(id)
+  var up = cx.scopes.parent(id)
+  while (up != NONE && cx.ast.end(up) == end) {
+    if let .VarDecl { .. } = cx.ast.node(up) { return exporterOf(cx, up) != NONE }
+    up = cx.scopes.parent(up)
+  }
+  return false
+}
+
 fn eraseType(cx: &mut Cx, id: NodeId, kind: EraseKind) {
   if (cx.rw.has(id)) return
   var span = cx.ast.span(id)
   var frag = cx.frag()
-  if (kind == .AsType && endsStatement(cx.src, span.end)) frag.str(";")
+  if (kind == .AsType && endsStatement(cx.src, span.end) && !endsExport(cx, id)) frag.str(";")
   else if (wouldJoin(cx.src, span)) frag.str(" ")
   if (!mustStayOnLine(cx, id, kind)) keepLines(&mut frag, cx.src, span.start, span.end)
   _ = cx.rw.replaceRaw(id, frag)
@@ -241,8 +253,8 @@ test "strip emits enums, namespaces and parameter properties" {
     },
     {
       .name = "nested namespace",
-      .source = "namespace A.B { export const { x } = y; export function f() { return { x } } }",
-      .expected = "var A; (function (A) { let B; (function (B) { ;({ x: B.x } = y); function f() { return { x: B.x } } B.f = f; })(B = A.B || (A.B = {})); })(A || (A = {}));",
+      .source = "namespace A.B { export const { x } = y as T\n[1]; export function f() { return { x } } }",
+      .expected = "var A; (function (A) { let B; (function (B) { ;({ x: B.x } = y);\n[1]; function f() { return { x: B.x } } B.f = f; })(B = A.B || (A.B = {})); })(A || (A = {}));",
     },
     {
       .name = "merged nested namespace",
@@ -281,8 +293,8 @@ test "strip drops imports and exports without a value" {
     },
     {
       .name = "local types",
-      .source = "interface T {}\nclass C {}\nnamespace N { export type A = T }\nexport { T, C, N }\nexport default T",
-      .expected = "\nclass C {}\n\nexport {  C,  }\n",
+      .source = "interface T {}\nclass C {}\nnamespace N { export type A = T }\nnamespace D { declare const b: T }\nexport { T, C, N, D }\nexport default T",
+      .expected = "\nclass C {}\n\nvar D; (function (D) {  })(D || (D = {}));\nexport {  C,  D }\n",
     },
     {
       .name = "alias of an alias",

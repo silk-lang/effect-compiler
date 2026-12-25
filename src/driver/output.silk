@@ -2,6 +2,7 @@
 import std.collections.bytes { ByteBuf }
 import std.fs
 import std.fs { FsError }
+import std.fs.basic { writeFileParts }
 import std.fs.file { writeFileAtomicMode }
 import std.mem.allocator { AllocRef }
 import std.path
@@ -41,14 +42,38 @@ fn crossesLink(a: AllocRef, dir: str, rel: str) -> Result<bool, FsError> {
   return .Ok(false)
 }
 
+fn isSameFile(a: AllocRef, source: str, other: &fs.FileMeta) -> bool {
+  if (source.len == 0) return false
+  return match fs.stat(a, source) {
+    .Ok(meta) => meta.ino == other.ino && meta.dev == other.dev,
+    .Err(_) => true,
+  }
+}
+
 /// Writes a file at a relative path without `..`. Executable sources, such as
-/// command line entry points, stay executable.
-pub fn write(a: AllocRef, dir: str, rel: str, data: str, sourceMode: u32) -> Result<bool, FsError> {
+/// command line entry points, stay executable. A file that exists keeps its
+/// inode, which `node --watch` follows on Linux, and one that would not change
+/// is left alone, so that a build without changes restarts nothing. `source` is
+/// the file it was made from, or empty: a hard link to that gets replaced.
+pub fn writeFrom(a: AllocRef, dir: str, rel: str, data: str, source: str, sourceMode: u32) -> Result<bool, FsError> {
   if (try crossesLink(a, dir, rel)) return .Err(.InvalidPath)
   var to = try fs.joinPath(a, dir, rel)
   try fs.mkdirAll(a, path.parent(to.asStr()))
   var parts: [1]str = { data }
+  if let .Ok(old) = fs.lstat(a, to.asStr()) {
+    if (old.isFile && !isSameFile(a, source, &old) && ((old.mode ^ sourceMode) & 0o100) == 0) {
+      if let .Ok(text) = fs.readFile(a, to.asStr()) {
+        if (text.asStr() == data) return .Ok(true)
+      }
+      if let .Ok(_) = writeFileParts(a, to.asStr(), parts[0..1]) { return .Ok(true) }
+    }
+  }
   return writeFileAtomicMode(a, to.asStr(), parts[0..1], 0o644 | (sourceMode & 0o111))
+}
+
+/// Writes a file that has no source of its own, see `writeFrom`.
+pub fn write(a: AllocRef, dir: str, rel: str, data: str, sourceMode: u32) -> Result<bool, FsError> {
+  return writeFrom(a, dir, rel, data, "", sourceMode)
 }
 
 test "driver.output refuses directories that contain the source" {
@@ -68,4 +93,21 @@ test "driver.output refuses directories that contain the source" {
   var inside = expectOk(tmp.join("p/src/dist"))
   var made = expectOk(prepare(a, canonical.asStr(), inside.asStr()))
   expectStrEqual(path.fileName(made.asStr()), "dist")
+}
+
+test "driver.output changes a file in place, but not a source it is linked to" {
+  var a = testAlloc()
+  var tmp = expectOk(tempDir())
+  var root = expectOk(tmp.join("out"))
+  _ = expectOk(fs.mkdirAll(a, root.asStr()))
+  var dir = root.asStr()
+  _ = expectOk(write(a, dir, "a.js", "1", 0))
+  var to = expectOk(tmp.join("out/a.js"))
+  var before = expectOk(fs.stat(a, to.asStr()))
+  _ = expectOk(write(a, dir, "a.js", "22", 0))
+  expectTrue(expectOk(fs.stat(a, to.asStr())).ino == before.ino)
+  var text = expectOk(fs.readFile(a, to.asStr()))
+  expectStrEqual(text.asStr(), "22")
+  _ = expectOk(writeFrom(a, dir, "a.js", "3", to.asStr(), 0))
+  expectTrue(expectOk(fs.stat(a, to.asStr())).ino != before.ino)
 }

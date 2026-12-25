@@ -23,3 +23,11 @@ log(Effect.gen(function*() {
   const early = [peek(), yield* Effect.sync(peek)]
   return [early, Math.max(yield* Effect.succeed(1), yield* Effect.succeed(2))]
 }))
+class Model { static label = "outer" }
+log(Effect.gen(function*() {
+  const labels = [Model.label]
+  { class Model { static label = "inner" } ; labels.push(Model.label); Model = yield* Effect.succeed({ label: "new" }); labels.push(Model.label) }
+  try { throw "caught" } catch (e) { var e = e + "!"; labels.push(e) }
+  yield* Effect.void
+  return [labels, String(e)]
+}))

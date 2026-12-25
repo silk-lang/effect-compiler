@@ -4,9 +4,10 @@ import std.collections.hashmap { HashMap }
 import std.mem.allocator { AllocRef }
 import base.util { oom }
 import passes.cx { Cx }
-import passes.ts.text { declarationIn, statementOf, statementsOf }
+import passes.ts.text { declarationIn, statementOf, statementsOf, wordEnd }
 import sema.scope { SymbolId }
 import syntax.ast { NONE, NodeId }
+import syntax.trivia { skipTrivia }
 
 pub struct Member {
   pub owner: SymbolId, // of the enum or namespace
@@ -72,6 +73,20 @@ pub fn exporterOf(cx: &Cx, decl: NodeId) -> NodeId {
   return isNamespace(cx, up) ? up : NONE
 }
 
+/// `declare const a: T` and the like. They print nothing, but TypeScript counts them as content.
+fn isAmbientValue(cx: &Cx, stmt: NodeId) -> bool {
+  var at = cx.ast.start(stmt)
+  var word = cx.src[at..wordEnd(cx.src, at)]
+  if (word == "export") {
+    at = skipTrivia(cx.src, wordEnd(cx.src, at)).end
+    word = cx.src[at..wordEnd(cx.src, at)]
+  }
+  if (word != "declare") return false
+  at = skipTrivia(cx.src, wordEnd(cx.src, at)).end
+  word = cx.src[at..wordEnd(cx.src, at)]
+  return word != "interface" && word != "type"
+}
+
 /// Whether a namespace holds anything that exists at run time.
 fn hasValues(cx: &Cx, namespace: NodeId) -> bool {
   var body = statementsOf(cx, namespace)
@@ -80,7 +95,7 @@ fn hasValues(cx: &Cx, namespace: NodeId) -> bool {
     var decl = declarationIn(cx, stmt)
     if (decl == NONE) return true
     match cx.ast.node(decl) {
-      .Erase { .. } => {},
+      .Erase { .. } => { if (isAmbientValue(cx, stmt)) return true },
       .TsNamespace { .. } => { if (hasValues(cx, decl)) return true },
       .TsImportEquals { .. } => { if (stmt != decl) return true },
       _ => { return true },

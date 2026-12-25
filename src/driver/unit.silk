@@ -159,7 +159,8 @@ fn fail(o: &mut Outcome, p: &Project, rel: str, what: str, e: FsError) {
 fn write(a: AllocRef, p: &Project, rel: str, x: &Artifact, mode: u32) -> Result<bool, FsError> {
   var to = ByteBuf.new(a)
   specifiers.putOutputPath(&mut to, rel)
-  try output.write(a, p.outDir.asStr(), to.asStr(), x.code.asStr(), mode)
+  var from = join(a, p.root.asStr(), rel)
+  try output.writeFrom(a, p.outDir.asStr(), to.asStr(), x.code.asStr(), from.asStr(), mode)
   if (x.map.isEmpty()) return .Ok(true)
   put(&mut to, ".map")
   return output.write(a, p.outDir.asStr(), to.asStr(), x.map.asStr(), 0)

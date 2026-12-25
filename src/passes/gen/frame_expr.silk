@@ -829,7 +829,8 @@ fn lowerPlainAssign(b: &mut Body, target: NodeId, value: NodeId) {
 fn lowerCompoundAssign(b: &mut Body, id: NodeId, op: AssignOp, target: NodeId, value: NodeId) {
   var place = core(b, target)
   if let .Ident = b.ast.node(place) {
-    if (isQuiet(b, b.scopes.symbol(place), place)) {
+    var symbol = b.scopes.symbol(place)
+    if (isQuiet(b, symbol, place) && isInitialized(b.ast, b.scopes, symbol, place)) {
       lower(b, value)
       return
     }

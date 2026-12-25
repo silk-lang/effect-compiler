@@ -86,7 +86,8 @@ Rules for moving a body to module level (L) and building a frame (F):
 - **F1** no yield inside `try` or in the scope of `using`.
 - **F2** `for...of` closes its iterator on `break`, `return`, an outer `continue` and a throw in the body, but
   never when a yielded effect fails or is interrupted.
-- **F3** destructured and default parameters are evaluated in the first step.
+- **F3** destructured and default parameters are evaluated in the first step. The library does it one operation
+  earlier, before a point where the fiber can yield, which the README lists.
 - **F4** locals are initialised before use.
 - **F5** a local used by a nested function is reloaded into a `const` of its original name in the block that
   creates the function, so nested code, including nested sites, always reads the original name. If such a
