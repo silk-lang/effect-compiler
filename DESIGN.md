@@ -17,7 +17,7 @@ source -> syntax.parser -> sema.scope -> sema.api -> passes.* -> emit.printer ->
 | `sema` | `scope`, `members`, `api`, `values` | Name resolution, captures, facts about effect's API, what an expression can do or be |
 | `emit` | `rewrite`, `printer`, `sourcemap` | Fragments and where they go. Copies source verbatim, applying them |
 | `passes` | `cx`, `gen/*`, `inline`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `untraced`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
-| `runtime` | `helper` | Text of the `$fx` JavaScript module, generated from Silk |
+| `runtime` | `helper` | Text of the JavaScript modules that output imports: `$fx`, and `untraced` for error classes |
 | | `specifiers`, `opt_out`, `compile` | File names and import paths, the opt-out comment, one file from source to output |
 | `driver` | `paths`, `failure`, `discover`, `output`, `cache`, `project`, `report`, `unit`, `pool`, `session` | Files, threads, caching. `project` decides version, options and place of the helper for each directory |
 | | `main`, `e2e` | Command line, end-to-end tests |
@@ -123,14 +123,12 @@ An operand not proven to be an effect goes through `$fx.y(x)`, which handles eve
 - In an import cycle the exports can be used before the module has run. They are function declarations, or `var`s that
   are only used after one of those ran, and the first call makes all state inside `load()`.
 - The import of the helper follows the first import of `effect` or `effect/Effect` that is left after types are erased.
-  Anywhere earlier it could load effect before a polyfill. A file with neither, which only happens with
-  `--untraced-errors`, imports it last. If such a file imports only `effect/Data`, the helper loads more of effect than
-  the file did, and so possibly before a polyfill that another module imports later.
+  Anywhere earlier it could load effect before a polyfill.
 - Frame classes are called `Object`, because V8 then prints `at loadUser` and not `at Frame.loadUser`.
 
 ## Errors without stack traces
 
-With `--untraced-errors`, `passes.untraced` puts `$fx.untraced(...)` around every call that makes an error class, and
+With `--untraced-errors`, `passes.untraced` puts `untraced(...)` around every call that makes an error class, and
 around `Data.Error` behind `extends`. It changes the call and not the class, so classes in other files, mixins and
 `.extend` need no rule of their own.
 
@@ -151,6 +149,13 @@ defaults and getters with the limit at 0, so what they throw would have no trace
   creating an error took 1.6 times as long on node, and with a plain function instead of a class 4 times.
 - **E6** without frames Bun gives an error no `stack` at all. The helper then defines an accessor that makes the first
   line when it is read, as node does.
+- **E7** `untraced` is a module of its own and not part of `$fx`. Files that only make error classes often import nothing
+  but `effect/Data`. With `$fx` they would load `effect/Effect`, possibly before a polyfill that another module imports
+  later, and put it into bundles. The module imports only `effect/Data`, has no statement to run and is imported after
+  all other imports of the file, one of which has loaded `effect/Data` by then.
+- **E8** bundlers drop at least the unused classes that they dropped before. The call around the name `Data.Error`, which
+  was no call, is marked `/* @__PURE__ */`. Around a call that the source marks, the comment then covers only
+  `untraced`, so it is repeated for the inner call.
 
 ## Schemas
 

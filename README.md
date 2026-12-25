@@ -38,8 +38,9 @@ specifiers in TypeScript files are renamed when they run.
 
 Output that needs it imports `_effect-runtime.mjs`. It is written at the top of the output directory, or, for a
 package below the source directory that has its own `effect` in `node_modules`, at the top of that package's output.
-Packages that share one copy of effect share one helper, and their files refer to each other, so ship the output
-directory as a whole. Compile a package on its own to publish it.
+With `--untraced-errors`, files that make error classes import a second small module, `_effect-untraced.mjs`, from the
+same place. Packages that share one copy of effect share one helper, and their files refer to each other, so ship the
+output directory as a whole. Compile a package on its own to publish it.
 
 | Option | |
 | --- | --- |
@@ -136,9 +137,14 @@ error is created, such as the rejection of invalid fields. Getters, checks and d
 - on Bun the first line starts with the name of the error, where Bun writes `Error`, and `line`, `column` and
   `sourceURL` are missing
 
-The option needs the runtime helper, so it does nothing for effect 4.0.0 to 4.2.1. An error keeps its trace if its class
-comes from a package or a file with `@effect-compiler off` or gets `Data.Error` in another way, as in
-`mixin(Data.Error)`, if its argument has an own property `__proto__`, or if `Error.stackTraceLimit` cannot be changed.
+Files that make such classes import `_effect-untraced.mjs`, which is 3.5 kB, or 1.5 kB minified. It loads nothing but
+`effect/Data`, which these files load anyway, so no module runs earlier than before. Bundlers still drop the unused
+classes they dropped before, for example those with `/*#__PURE__*/` before the base.
+
+The option was only verified with effect 4.2.2 and does nothing for 4.0.0 to 4.2.1. An error keeps its trace if its
+class comes from a package, a `.cts` file or a file with `@effect-compiler off` or gets `Data.Error` in another way,
+as in `mixin(Data.Error)`, if its argument has an own property `__proto__`, or if `Error.stackTraceLimit` cannot be
+changed.
 
 CPU time against the same compiled code without the option, as the median of 7 runs in alternation on a busy machine:
 

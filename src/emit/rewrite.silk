@@ -140,6 +140,8 @@ pub owned struct Rewrites {
   pub needsHelper: bool,
   /// What this file calls the helper.
   pub helperName: ByteBuf,
+  /// What this file calls the function that makes error classes without stack traces. Empty if unused.
+  pub untracedName: ByteBuf,
 }
 
 impl Rewrites {
@@ -154,6 +156,7 @@ impl Rewrites {
       .prologue = ByteBuf.new(a),
       .needsHelper = false,
       .helperName = ByteBuf.new(a),
+      .untracedName = ByteBuf.new(a),
     }
     put(&mut r.helperName, HELPER)
     for (var i = 0u32; i < nodeCount; i++) push<u32>(&mut r.index, NONE)

@@ -4,7 +4,7 @@ import std.collections.bytes { ByteBuf }
 import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.panic
-import base.util { push }
+import base.util { push, put }
 import emit.printer { HelperImport, Printer, Segment }
 import opt_out
 import passes.cx { Cx, Note, Options }
@@ -16,6 +16,8 @@ import passes.option
 import passes.pipe
 import passes.strip
 import passes.untraced
+import runtime.helper
+import runtime.helper { Module }
 import sema.api
 import sema.scope
 import sema.scope { Scopes }
@@ -27,8 +29,8 @@ pub struct Input<'a> {
   pub source: str<'a>,
   pub lang: Lang,
   pub opts: Options,
-  /// How this file imports the runtime helper, e.g. `../_effect-runtime.mjs`.
-  pub helperSpecifier: str<'a>,
+  /// The way from this file to the modules of `runtime.helper`: `./`, or `../` for each level.
+  pub helperDir: str<'a>,
 }
 
 pub owned struct Output {
@@ -40,6 +42,7 @@ pub owned struct Output {
   /// Source offset of each note.
   pub noteOffsets: Vec<u32>,
   pub needsHelper: bool,
+  pub needsUntraced: bool,
   pub usesEffect: bool,
 }
 
@@ -91,23 +94,39 @@ fn exemption(src: str, scopes: &Scopes, opts: &Options) -> str<'static> {
 }
 
 /// The import of the helper follows the first that loads `effect/Effect`, which the helper imports too.
-/// Any earlier and effect would run before modules the file imports first, such as a polyfill. A file that
-/// only loads other modules of effect, for its error classes, imports the helper last.
+/// Any earlier and effect would run before modules the file imports first, such as a polyfill.
 fn helperAnchor(cx: &Cx) -> NodeId {
-  var last = NONE
   if let .Program { body } = cx.ast.node(cx.ast.root) {
     for (var i = 0u32; i < body.len; i++) {
       var id = cx.ast.item(body, i)
       if let .Import { source, .. } = cx.ast.node(id) {
         var text = cx.text(source)
         var path = text[1..text.len - 1]
-        if (cx.rw.isErased(id)) continue
-        if (path == "effect" || path == "effect/Effect") return id
-        last = id
+        if ((path == "effect" || path == "effect/Effect") && !cx.rw.isErased(id)) return id
       }
     }
   }
+  return NONE
+}
+
+/// The import for error classes follows all others. One of them has loaded `effect/Data` by then, which is
+/// all it imports, so nothing runs earlier than before.
+fn lastImport(cx: &Cx) -> NodeId {
+  var last = NONE
+  if let .Program { body } = cx.ast.node(cx.ast.root) {
+    for (var i = 0u32; i < body.len; i++) {
+      var id = cx.ast.item(body, i)
+      if (Type.isVariant(&cx.ast.node(id), .Import) && !cx.rw.isErased(id)) last = id
+    }
+  }
   return last
+}
+
+fn helperPath(a: AllocRef, dir: str, module: Module) -> ByteBuf {
+  var out = ByteBuf.new(a)
+  put(&mut out, dir)
+  put(&mut out, helper.fileName(module))
+  return out
 }
 
 /// Whether the file starts with the directive `"use strict"` or has no code.
@@ -147,15 +166,20 @@ pub fn compileSource(a: AllocRef, input: Input) -> Result<Output, ParseError> {
     else cx.skipped("file", ast.root, reason)
   }
   if (input.lang == .Ts || input.lang == .Tsx) strip.run(&mut cx)
-  var helper: HelperImport = { cx.rw.needsHelper ? helperAnchor(&cx) : NONE, input.helperSpecifier }
-  panic.assert(!cx.rw.needsHelper || helper.after != NONE, "the helper is used without effect")
-  var p = Printer.new(a, src, &ast, &scopes.parents, &cx.rw, helper)
+  var runtimePath = helperPath(a, input.helperDir, .Runtime)
+  var runtime: HelperImport = { cx.rw.needsHelper ? helperAnchor(&cx) : NONE, runtimePath.asStr() }
+  panic.assert(!cx.rw.needsHelper || runtime.after != NONE, "the helper is used without effect")
+  var needsUntraced = !cx.rw.untracedName.isEmpty()
+  var untracedPath = helperPath(a, input.helperDir, .Untraced)
+  var p = Printer.new(a, src, &ast, &scopes.parents, &cx.rw, runtime)
+  if (needsUntraced) p.untraced = { lastImport(&cx), untracedPath.asStr() }
+  panic.assert(!needsUntraced || p.untraced.after != NONE, "error classes are changed without effect")
   // As TypeScript does for CommonJS. Modules are strict anyway.
   if (input.opts.commonJs && !isStrict(&ast, src)) p.directive = "\"use strict\";\n"
   p.file()
   var offsets = Vec<u32>.new(a)
   for (var i = 0usize; i < cx.notes.len(); i++) push<u32>(&mut offsets, ast.start(cx.notes.at(i).node))
   return .Ok(Output {
-    .code = p.out, .segments = p.segments, .steps = cx.rw.steps, .notes = cx.notes, .noteOffsets = offsets, .needsHelper = cx.rw.needsHelper, .usesEffect = apis.firstImport != NONE
+    .code = p.out, .segments = p.segments, .steps = cx.rw.steps, .notes = cx.notes, .noteOffsets = offsets, .needsHelper = cx.rw.needsHelper, .needsUntraced = needsUntraced, .usesEffect = apis.firstImport != NONE
   })
 }

@@ -1,13 +1,17 @@
-//! `--untraced-errors`: every call that makes an error class goes through `$fx.untraced`, so that
-//! creating an instance records no stack trace. The call is changed and not the class that extends its
-//! result, so where that class is and how it is written does not matter.
-import std.text { endsWith, findStr, trimAscii }
+//! `--untraced-errors`: every call that makes an error class goes through `untraced` of `runtime.helper`,
+//! so that creating an instance records no stack trace. The call is changed and not the class that
+//! extends its result, so where that class is and how it is written does not matter.
+import std.text { endsWith, findStr }
+import emit.printer { endsLine }
 import passes.cx { Cx }
 import sema.api { apiOf, callOf, isApi, isDecorator, unwrap }
 import sema.values { isSteadyName }
 import syntax.ast { NONE, NodeId }
 test import passes.cx { Options }
 test import passes.pipe { expectRewritesWith }
+
+/// Lets bundlers drop the call after it when nothing uses the result.
+const PURE: str = "/* @__PURE__ */ "
 
 /// What `id` was evaluated from: the initialiser if it is a constant of this file.
 fn definitionOf(cx: &Cx, id: NodeId) -> NodeId {
@@ -53,30 +57,61 @@ fn errorClassIn(cx: &Cx, id: NodeId) -> NodeId {
   return NONE
 }
 
-/// A comment such as `/*#__PURE__*/` stands before `id`. It would only cover the call around it, and
-/// bundlers would keep the class.
+/// Where the comment that ends at `end` starts, or `end` if there is none. Only what is followed by a line
+/// break can be a line comment.
+fn commentStart(src: str, end: usize, atLineEnd: bool) -> usize {
+  if (endsWith(src[..end], "*/")) {
+    for (var at = end - 2; at >= 2; at--) {
+      if (src[at - 2..at] == "/*") return at - 2
+    }
+  } else if (atLineEnd) {
+    for (var at = end; at >= 2 && !endsLine(src[at - 1]); at--) {
+      if (src[at - 2..at] == "//") return at - 2
+    }
+  }
+  return end
+}
+
+/// A comment such as `/*#__PURE__*/` stands before `id`, possibly with parentheses or other comments
+/// between. It would only cover the call around it, and bundlers would keep the class.
 fn isMarkedPure(cx: &Cx, id: NodeId) -> bool {
-  var before = trimAscii(cx.src[..cx.ast.start(id)])
-  if (!endsWith(before, "__*/") && !endsWith(before, "__ */")) return false
-  return !Type.isVariant(&findStr(before, "__PURE__", before.len < 14 ? 0 : before.len - 14), .None)
+  var at = @cast<usize>(cx.ast.start(id))
+  var newline = false
+  while (at > 0) {
+    var before = cx.src[at - 1]
+    if (before == ' ' || before == '\t' || before == '(' || endsLine(before)) {
+      newline = newline || endsLine(before)
+      at--
+      continue
+    }
+    var start = commentStart(cx.src, at, newline)
+    if (start == at) return false
+    if (!Type.isVariant(&findStr(cx.src[start..at], "__PURE__", 0), .None)) return true
+    at = start
+    newline = false
+  }
+  return false
 }
 
 pub fn run(cx: &mut Cx) {
   for (var i = 0u32; i < cx.ast.len(); i++) {
     var id = errorClassIn(cx, i)
-    if (id == NONE) continue
+    if (id == NONE || cx.rw.has(id)) continue
     if (!cx.opts.helper) {
       cx.skipped("untraced", id, "the runtime helper was not verified with this version of effect")
       continue
     }
+    if (cx.rw.untracedName.isEmpty()) cx.rw.untracedName = cx.fresh("untraced")
     var f = cx.frag()
-    f.code("$fx.untraced(")
-    if (isMarkedPure(cx, id)) f.str("/* @__PURE__ */ ")
+    // The name `Data.Error` has no effect, so neither may the call that replaces it.
+    if (id != i) f.str(PURE)
+    f.str(cx.rw.untracedName.asStr())
+    f.str("(")
+    if (id == i && isMarkedPure(cx, id)) f.str(PURE)
     f.inner(id)
     f.str(")")
     // `extends` takes a call as it takes a name.
-    if (!cx.rw.replace(id, id == i ? .Call : .Primary, f)) continue
-    cx.rw.needsHelper = true
+    _ = cx.rw.replace(id, id == i ? .Call : .Primary, f)
     cx.optimized("untraced", id, "errors of this class record no stack trace")
   }
 }
@@ -84,16 +119,19 @@ pub fn run(cx: &mut Cx) {
 test "every place that makes an error class is covered, and nothing else" {
   var opts: Options = { .helper = true, .untracedErrors = true }
   expectRewritesWith(opts, run, {
-    { "class extends Data.TaggedError('A') {}", "class extends $fx.untraced(Data.TaggedError('A')) {}" },
-    { "class extends Data.Error {}", "class extends $fx.untraced(Data.Error) {}" },
+    { "class extends Data.TaggedError('A') {}", "class extends untraced$1(Data.TaggedError('A')) {}" },
+    { "class extends Data.Error {}", "class extends /* @__PURE__ */ untraced$1(Data.Error) {}" },
     {
-      "Schema.TaggedError('i')('A', { a: Data.TaggedError })", "$fx.untraced(Schema.TaggedError('i')('A', { a: Data.TaggedError }))"
+      "Schema.TaggedError('i')('A', { a: Data.TaggedError })", "untraced$1(Schema.TaggedError('i')('A', { a: Data.TaggedError }))"
     },
     {
-      "() => { const make = Schema.Error('A'); return make({}) }", "() => { const make = Schema.Error('A'); return $fx.untraced(make({})) }"
+      "() => { const make = Schema.Error('A'); return make({}) }", "() => { const make = Schema.Error('A'); return untraced$1(make({})) }"
     },
     {
-      "/*#__PURE__*/ Data.TaggedError('A')", "/*#__PURE__*/ $fx.untraced(/* @__PURE__ */ Data.TaggedError('A'))"
+      "/*#__PURE__*/ Data.TaggedError('A')", "/*#__PURE__*/ untraced$1(/* @__PURE__ */ Data.TaggedError('A'))"
+    },
+    {
+      "// @__PURE__\n(/* a */ Data.TaggedError('A'))", "// @__PURE__\n(/* a */ untraced$1(/* @__PURE__ */ Data.TaggedError('A')))"
     },
     // Instances of the library's own class, other classes, and what only looks like a call for a class.
     { "new Data.Error(Data.Error)" },

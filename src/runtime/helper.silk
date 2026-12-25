@@ -1,4 +1,7 @@
-//! The JavaScript runtime module compiled code imports as `$fx`.
+//! The JavaScript modules that compiled code imports: the runtime helper as `$fx`, and with
+//! `--untraced-errors` a small one for error classes.
+//!
+//! The runtime helper
 //!
 //! Exports, with `step` a function called as `step(value, fiber)` on its frame:
 //!
@@ -30,9 +33,6 @@
 //! - `keys(object)`: the keys for...in visits, for `each`.
 //! - `provide(effect, key, value, key, value, ...)`: the effect with these services. The first of two
 //!   values for one key wins.
-//! - `untraced(Base)`: `Data.Error`, or a class that a call of `Data.TaggedError`, `Schema.Error` or
-//!   `Schema.TaggedError` just made, whose instances record no stack frames. Only there with
-//!   `--untraced-errors`.
 //!
 //! Import cycles can call compiled functions before this module is evaluated. All exports work then,
 //! as long as effect itself was evaluated: they are functions, or used only after one was called.
@@ -44,7 +44,6 @@
 //! - of fibers: `_stack`, `_deferredInterrupt`, `currentOpCount`, `succeedWith`, `context`,
 //!   `cache.maxOpsBeforeYield` and `cache.scheduler`.
 //! - that the run loop inlines at most 31 operations and cuts stack traces at `~effect/Effect`.
-//! - with `--untraced-errors`, what the constructor of `Data.Error` does.
 //!
 //! The module checks the members itself, those of effects when it loads and those of fibers when
 //! the first frame runs. If one is missing, frames run on `Effect.gen` alone. That form behaves the
@@ -52,11 +51,22 @@
 //!
 //! With a scheduler whose `shouldYield` is not effect's own, every operation goes through the run
 //! loop, so the scheduler is asked exactly as often as before.
+//!
+//! The module for error classes
+//!
+//! It exports `untraced(Base)`: `Data.Error`, or a class that a call of `Data.TaggedError`, `Schema.Error`
+//! or `Schema.TaggedError` just made, whose instances record no stack frames. It relies on what the
+//! constructor of `Data.Error` does. It is a module of its own because a file that only makes error
+//! classes must not load `effect/Effect`, and it has no statement to run, so bundlers can drop it.
 import std.collections.bytes { ByteBuf }
 import base.util { put }
 
-/// Written once per output directory under this name.
-pub const FILE_NAME: str = "_effect-runtime.mjs"
+/// Each is written once per output directory, if a file there needs it.
+pub enum Module : u8 { Runtime, Untraced }
+
+pub fn fileName(module: Module) -> str<'static> {
+  return module == .Runtime ? "_effect-runtime.mjs" : "_effect-untraced.mjs"
+}
 
 const HEADER: str =
 "// Runs the code that effect-compiler generates from Effect.gen, Effect.fnUntraced and Effect.fn.\n"
@@ -72,6 +82,7 @@ const HEADER: str =
 "import * as Equal from 'effect/Equal'\n"
 "import * as Hash from 'effect/Hash'\n"
 "import * as Scheduler from 'effect/Scheduler'\n"
+"\n"
 
 /// What works at any time, also before the module is evaluated.
 const EXPORTS: str =
@@ -599,10 +610,9 @@ const LOOPS: str =
 "\n"
 "if (Call4 === undefined) load()\n"
 
-/// What `--untraced-errors` adds.
 const UNTRACED: str =
-"\n"
-"// ---- error classes that record no stack trace\n"
+"// Error classes that record no stack trace, for effect-compiler --untraced-errors.\n"
+"import * as Data from 'effect/Data'\n"
 "\n"
 "// Every error class that effect makes extends Data.Error, and `super()` finds the constructor to call through\n"
 "// the prototype of the class. Here it finds a copy of the constructor of Data.Error that does the same without\n"
@@ -678,20 +688,21 @@ const UNTRACED: str =
 "}\n"
 
 /// Appends the text of the module.
-pub fn source(out: &mut ByteBuf, untracedErrors: bool) {
+pub fn source(out: &mut ByteBuf, module: Module) {
+  if (module == .Untraced) {
+    put(out, UNTRACED)
+    return
+  }
   put(out, HEADER)
-  if (untracedErrors) put(out, "import * as Data from 'effect/Data'\n")
-  put(out, "\n")
   put(out, EXPORTS)
   put(out, PROBES)
   put(out, FRAMES)
   put(out, DELEGATION)
   put(out, FALLBACK)
   put(out, LOOPS)
-  if (untracedErrors) put(out, UNTRACED)
 }
 
-/// Whether the helper was verified against this version of effect. Exact, because it depends on
+/// Whether both modules were verified against this version of effect. Exact, because they depend on
 /// private members and on operation counts, which any release may change.
 pub fn supports(version: str) -> bool {
   return version == "4.2.2"

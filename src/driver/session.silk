@@ -27,6 +27,7 @@ import emit.printer { Segment }
 import emit.sourcemap
 import passes.cx { Options }
 import runtime.helper
+import runtime.helper { Module }
 import specifiers
 test import std.mem.system { SystemAllocator }
 test import std.testing { expectEqual, expectOk, expectStrEqual, tempDir, testAlloc }
@@ -54,8 +55,10 @@ pub const OK: i32 = 0
 pub const FILES_FAILED: i32 = 1
 pub const BAD_REQUEST: i32 = 2
 
-/// The helper's source as its map names it. Tools treat files in node_modules as library code.
-const HELPER_SOURCE: str = "node_modules/effect-compiler/runtime.mjs"
+/// The source of a helper module as its map names it. Tools treat files in node_modules as library code.
+fn mapSource(module: Module) -> str<'static> {
+  return module == .Runtime ? "node_modules/effect-compiler/runtime.mjs" : "node_modules/effect-compiler/untraced.mjs"
+}
 
 pub fn complain(what: str, subject: str) {
   io.eprint("effect-compiler: ")
@@ -119,7 +122,9 @@ fn targetsAreDistinct(a: AllocRef, req: &Request, tree: &Tree, folders: &Vec<Fol
   for (var i = 0usize; i < folders.len(); i++) {
     var home = folders.at(i).home.asStr()
     if (!folders.at(i).opts.helper || (i > 0 && home.len == 0)) continue
-    planCode(a, &mut planned, "the runtime helper", join(a, home, helper.FILE_NAME), req.sourceMap)
+    planCode(a, &mut planned, "the runtime helper", join(a, home, helper.fileName(.Runtime)), req.sourceMap)
+    if (!req.untracedErrors) continue
+    planCode(a, &mut planned, "the helper for error classes", join(a, home, helper.fileName(.Untraced)), req.sourceMap)
   }
   for (var i = 0usize; i < tree.sources.len(); i++) {
     var from = tree.sources.at(i).asStr()
@@ -240,16 +245,16 @@ fn copyOthers(a: AllocRef, p: &Project, tree: &Tree) -> usize {
   return failed
 }
 
-fn writeHelper(a: AllocRef, p: &Project, folder: &Folder) -> Result<bool, FsError> {
-  var home = folder.home.asStr()
+fn writeHelper(a: AllocRef, p: &Project, home: str, module: Module) -> Result<bool, FsError> {
+  var name = helper.fileName(module)
   var text = ByteBuf.new(a)
-  helper.source(&mut text, folder.opts.untracedErrors)
-  var file = join(a, home, helper.FILE_NAME)
+  helper.source(&mut text, module)
+  var file = join(a, home, name)
   if (p.sourceMap) {
     var map = ByteBuf.new(a)
-    sourcemap.write(a, &mut map, helper.FILE_NAME, HELPER_SOURCE, text.asStr(), text.asStr(), [_]Segment { { 0, 0, true } }[..], {}, true)
+    sourcemap.write(a, &mut map, name, mapSource(module), text.asStr(), text.asStr(), [_]Segment { { 0, 0, true } }[..], {}, true)
     put(&mut text, "//# sourceMappingURL=")
-    put(&mut text, helper.FILE_NAME)
+    put(&mut text, name)
     put(&mut text, ".map\n")
     var mapFile = copyOf(a, file.asStr())
     put(&mut mapFile, ".map")
@@ -259,22 +264,22 @@ fn writeHelper(a: AllocRef, p: &Project, folder: &Folder) -> Result<bool, FsErro
 }
 
 /// Lets the modules in `home` use the helper in `other`, which imports the same copy of effect.
-fn forwardHelper(a: AllocRef, p: &Project, home: str, other: str) -> Result<bool, FsError> {
+fn forwardHelper(a: AllocRef, p: &Project, home: str, other: str, module: Module) -> Result<bool, FsError> {
   var from = join(a, p.outDir.asStr(), home)
-  var target = join(a, other, helper.FILE_NAME)
+  var target = join(a, other, helper.fileName(module))
   var to = join(a, p.outDir.asStr(), target.asStr())
   var way = relative(a, from.asStr(), to.asStr())
   var text = copyOf(a, "export * from \"")
   if (!startsWith(way.asStr(), ".")) put(&mut text, "./")
   sourcemap.putUrl(&mut text, way.asStr())
   put(&mut text, "\"\n")
-  var file = join(a, home, helper.FILE_NAME)
+  var file = join(a, home, helper.fileName(module))
   return output.write(a, p.outDir.asStr(), file.asStr(), text.asStr(), 0)
 }
 
-/// Writes the helper for the folders that need it, once for each copy of effect:
+/// Writes a helper module for the folders that need it, once for each copy of effect:
 /// the driver only runs frames of its own instance. Returns how many files failed.
-fn writeHelpers(a: AllocRef, p: &Project, isNeeded: &Vec<bool>) -> usize {
+fn writeHelpers(a: AllocRef, p: &Project, module: Module, isNeeded: &Vec<bool>) -> usize {
   var failed = 0usize
   for (var i = 0usize; i < p.folders.len(); i++) {
     if (!*isNeeded.at(i)) continue
@@ -283,13 +288,13 @@ fn writeHelpers(a: AllocRef, p: &Project, isNeeded: &Vec<bool>) -> usize {
       .Some(k) => {
         var other = p.folders.at(k).home.asStr()
         if (other == home) continue
-        forwardHelper(a, p, home, other)
+        forwardHelper(a, p, home, other, module)
       },
-      .None => writeHelper(a, p, p.folders.at(i)),
+      .None => writeHelper(a, p, home, module),
     }
     if let .Err(e) = written {
       failed++
-      var file = join(a, home, helper.FILE_NAME)
+      var file = join(a, home, helper.fileName(module))
       complainAbout(a, "cannot write ", file.asStr(), e)
     }
   }
@@ -413,8 +418,10 @@ fn compile(
   var failed = t.failed + tree.unreadable.len()
   // The output is complete before anything long is printed, which can block.
   if (!req.check) {
-    var isNeeded = foldersWhere(a, p, &outcomes, |o| o.needsHelper)
-    failed += writeHelpers(a, p, &isNeeded)
+    var needRuntime = foldersWhere(a, p, &outcomes, |o| o.needsHelper)
+    failed += writeHelpers(a, p, .Runtime, &needRuntime)
+    var needUntraced = foldersWhere(a, p, &outcomes, |o| o.needsUntraced)
+    failed += writeHelpers(a, p, .Untraced, &needUntraced)
     if (req.copy) failed += copyOthers(a, p, tree)
   }
   var isUsed = foldersWhere(a, p, &outcomes, |o| o.usesEffect)
