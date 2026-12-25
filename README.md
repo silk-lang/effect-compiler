@@ -2,7 +2,8 @@
 
 An ahead-of-time compiler for projects that use version 4 of the npm library
 [`effect`](https://effect.website). It reads the JavaScript and TypeScript modules of a directory and
-writes JavaScript modules that behave the same with less work at run time. It is written in Silk.
+writes JavaScript modules that behave the same with less work at run time. It is written in
+[Silk](https://github.com/silk-lang/silk), and building it needs a `silk` compiler on the `PATH`.
 
 It does three things:
 
@@ -16,8 +17,8 @@ It does three things:
 ## Use
 
 ```sh
-silk build -m effect-compiler -O2          # from the root of the Silk repository
-effect-compiler/.silk-cache/out/effect-compiler src --out-dir dist
+silk build -O2
+.silk-cache/out/effect-compiler src --out-dir dist
 ```
 
 Every `.ts`, `.mts`, `.cts`, `.tsx`, `.js`, `.mjs` and `.jsx` file below `src` is written to the same place
@@ -197,8 +198,8 @@ something to optimise, takes 0.20 s, or 0.05 s when all results are cached.
 ## Testing
 
 ```sh
-silk test -m effect-compiler --target unit_tests
-silk test -m effect-compiler --target e2e_tests
+silk test --target unit_tests
+silk test --target e2e_tests
 ```
 
 The unit tests need nothing but Silk. The end-to-end tests compile the programs in `tests/fixtures` and compare
