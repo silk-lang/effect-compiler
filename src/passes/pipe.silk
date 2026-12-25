@@ -5,19 +5,22 @@
 //! A pipeline evaluates every argument before it applies the first stage. The
 //! nested form applies a stage before it evaluates the next one's arguments, so
 //! each conversion needs a proof that nobody can tell. Stages without one stay
-//! in a `.pipe(...)` of their own.
+//! in a `.pipe(...)` of their own, or go through a function that takes the arguments
+//! of all, see `passes.pipe_shared`. That also serves values that may not come from the
+//! library.
 import std.collections.bytes { ByteBuf }
 import std.collections.hashmap { HashMap }
 import std.collections.vec { Vec }
 import base.util { oom, push, put }
 import emit.rewrite { Frag }
 import passes.cx { Cx, Options }
+import passes.pipe_shared { Head, How, Part, Shapes, guardOf, isImported, shapeFor }
 import sema.api {
-  Pipe, apiOf, callOf, combinator, isApi, isDecorator, isEffectKind, isInstance, kindOf, pipeOf, unwrap
+  Pipe, apiOf, callOf, combinator, isApi, isDecorator, isEffectKind, isGlobalFree, isInstance, kindOf, pipeOf, unwrap
 }
 import sema.members { Combinator, Kind }
 import sema.values { ignoresReceiver, isSteady, isUnobservable }
-import syntax.ast { List, NONE, NodeId }
+import syntax.ast { List, MEMBER_STATIC, NONE, NodeId }
 test import std.testing { check, reportStrDiffFailure, testAlloc }
 test import emit.printer { Printer }
 test import sema.api
@@ -241,16 +244,18 @@ fn firstBarrier(cx: &Cx, stages: &[Stage]) -> usize {
   return stages.len
 }
 
+/// A kept stage needs a value with a `pipe` method in front of it.
+fn keepBeforeKept(stages: &mut [Stage]) {
+  for (var i = stages.len; i-- > 1;) {
+    if (stages[i].form == .Keep && !isPipeable(stages[i - 1].result)) stages[i - 1].form = .Keep
+  }
+}
+
 fn keepUnproven(cx: &Cx, chain: &mut Chain, isMethod: bool) {
   var barrier = firstBarrier(cx, chain.stages.asSlice())
   var stages = chain.stages.asMutSlice()
   for (var i = barrier; i < stages.len; i++) stages[i].form = .Keep
-  if (!isMethod) return
-  // A kept stage needs a value with a `pipe` method in front of it.
-  for (var i = stages.len; i-- > 1;) {
-    if (stages[i].form != .Keep || isPipeable(stages[i - 1].result)) continue
-    stages[i - 1].form = .Keep
-  }
+  if (isMethod) keepBeforeKept(stages)
 }
 
 fn count(stages: &[Stage], form: Form) -> usize {
@@ -289,12 +294,20 @@ fn trivia(cx: &Cx, f: &mut Frag, from: u32, to: u32) -> bool {
   return any
 }
 
-/// The same next to a parenthesis, where spaces alone are not worth keeping.
-fn innerTrivia(cx: &Cx, f: &mut Frag, from: u32, to: u32) -> bool {
+fn hasByte(cx: &Cx, from: u32, to: u32, byte: u8) -> bool {
   for (var i = from; i < to; i++) {
-    if (cx.src[i] == '\n' || cx.src[i] == '/') return trivia(cx, f, from, to)
+    if (cx.src[i] == byte) return true
   }
   return false
+}
+
+fn hasComment(cx: &Cx, from: u32, to: u32) -> bool {
+  return hasByte(cx, from, to, '/')
+}
+
+/// The same next to a parenthesis, where spaces alone are not worth keeping.
+fn innerTrivia(cx: &Cx, f: &mut Frag, from: u32, to: u32) -> bool {
+  return (hasByte(cx, from, to, '\n') || hasComment(cx, from, to)) && trivia(cx, f, from, to)
 }
 
 /// Where the parts of a pipeline are in the source, to keep its layout.
@@ -430,12 +443,15 @@ pub fn plan(cx: &Cx, p: &Pipe) -> Option<Chain> {
   return .Some(chain)
 }
 
-/// The stages without those that another pass made part of an earlier one.
+/// The stages without those that another pass made part of an earlier one. A step function
+/// that has stored a stage has made its closure.
 fn remaining(cx: &Cx, chain: &Chain) -> Chain {
   var left = Chain { .source = chain.source, .stages = Vec<Stage>.new(cx.alloc) }
   for (var i = 0usize; i < chain.stages.len(); i++) {
     var stage = *chain.stages.at(i)
-    if (!cx.rw.isErased(stage.node)) push<Stage>(&mut left.stages, stage)
+    if (cx.rw.isErased(stage.node)) continue
+    if (cx.rw.has(stage.node)) stage.form = .Keep
+    push<Stage>(&mut left.stages, stage)
   }
   return left
 }
@@ -450,16 +466,204 @@ fn layoutOf(cx: &Cx, p: &Pipe) -> Layout {
   }
 }
 
-fn nestPipe(cx: &mut Cx, id: NodeId, p: Pipe) {
+// ---- stages applied by a shared function
+/// Typed code cannot give `pipe` more. Applied, they are nested as deeply.
+const MAX_SHARED: usize = 20
+
+/// A pipeline as a call of a shared function.
+owned struct Shared {
+  head: Head,
+  stages: Vec<Stage>,
+  parts: Vec<Part>,
+  /// Stages for which the library makes no closure.
+  calls: usize,
+  names: usize,
+}
+
+/// The code at `id` can run more than once: it is in a function or the field of an instance.
+fn canRunAgain(cx: &Cx, id: NodeId) -> bool {
+  for (var up = cx.scopes.parent(id); up != NONE; up = cx.scopes.parent(up)) {
+    match cx.ast.node(up) {
+      .Func { .. } => { return true },
+      .ClassMember { kind, flags, .. } => { if (kind == .Field && (flags & MEMBER_STATIC) == 0) return true },
+      _ => {},
+    }
+  }
+  return false
+}
+
+fn calleeOf(cx: &Cx, id: NodeId) -> NodeId {
+  return match cx.ast.node(id) { .Call { callee, .. } => callee, _ => NONE }
+}
+
+/// A call that returns a function of the library, which has no use for `this`.
+fn isCurried(cx: &Cx, core: NodeId) -> bool {
+  var call = match callOf(cx.apis, core) {
+    .Some(c) => c,
+    .None => { return false },
+  }
+  if (call.spread) return false
+  return match combinator(cx.apis, &call.api) {
+    .Some(c) => hasDataLastCount(c, call.args.len),
+    .None => false,
+  }
+}
+
+/// What a shared function does with a stage. All arguments were evaluated before, so
+/// unlike in `classify` it does not matter what they are.
+fn addShared(cx: &Cx, s: &mut Shared, node: NodeId, value: Kind) -> Kind {
+  var core = unwrap(cx.ast, node)
+  var isCall = match cx.ast.node(core) { .Call { .. } => true, _ => false }
+  var stage = isCall ? callStage(cx, node, core, value) : functionStage(cx, node, core, value, .Pipe, true)
+  var part: Part = { .Keep, NONE, 0 }
+  if (cx.rw.has(node) || cx.rw.has(core)) {
+    stage.form = .Keep
+  } else if (isCall) {
+    var callee = calleeOf(cx, core)
+    if (stage.form == .First && isImported(cx, callee)) {
+      if let .Call { args, .. } = cx.ast.node(core) { part = { .Call, callee, args.len } }
+    } else if (isCurried(cx, core)) {
+      part.how = .Value
+    }
+  } else if (!Type.isVariant(&apiOf(cx.apis, core), .None) && isImported(cx, core)) {
+    part = { .Name, core, 0 }
+  } else if (ignoresReceiver(cx.apis, core)) {
+    part.how = .Value
+  }
+  stage.form = match part.how { .Call => .First, .Name | .Value => .Apply, .Keep => .Keep }
+  if (s.stages.len() > 0) stage.from = cx.ast.end(s.stages.at(s.stages.len() - 1).node)
+  push<Stage>(&mut s.stages, stage)
+  push<Part>(&mut s.parts, part)
+  return stage.result
+}
+
+/// The guard for a value that nothing is known of, going by the first stage that says what
+/// its author took it for. False if there is none.
+fn findGuard(cx: &Cx, p: &Pipe, head: &mut Head) -> bool {
+  for (var i = 0usize; i < p.stages.len(); i++) {
+    var core = unwrap(cx.ast, *p.stages.at(i))
+    var isCall = match cx.ast.node(core) { .Call { .. } => true, _ => false }
+    var callee = isCall ? unwrap(cx.ast, calleeOf(cx, core)) : core
+    var api = match apiOf(cx.apis, callee) {
+      .Some(found) => found,
+      .None => { continue },
+    }
+    head.guard = guardOf(api.mod)
+    if (Type.isVariant(&head.guard, .None)) return false
+    if let .Member { object, .. } = cx.ast.node(callee) { head.module = object }
+    if (head.module == NONE || !isImported(cx, head.module)) return false
+    if let .Some(c) = combinator(cx.apis, &api) { head.needsTest = i == 0 && isCall && c.test == .Self && c.mod == api.mod }
+    return isGlobalFree(cx.apis, "Reflect", cx.ast.root)
+  }
+  return false
+}
+
+fn planShared(cx: &Cx, p: &Pipe) -> Option<Shared> {
+  if (p.spread || p.stages.len() == 0 || p.stages.len() > MAX_SHARED || cx.rw.has(p.node) || !hasPlainCallee(cx, p.node) || !canRunAgain(cx, p.node)) return .None
+  var s = Shared {
+    .head = { NONE, .None, false, p.style == .Method ? NONE : calleeOf(cx, p.node) }, .stages = Vec<Stage>.new(cx.alloc), .parts = Vec<Part>.new(cx.alloc), .calls = 0, .names = 0
+  }
+  var kind = kindOf(cx.apis, p.source)
+  if (isKnownPipe(cx, p)) {
+    if (s.head.pipe != NONE && !isImported(cx, s.head.pipe)) return .None
+  } else {
+    if (!findGuard(cx, p, &mut s.head)) return .None
+    if let .Some(guard) = s.head.guard { if (s.head.needsTest) kind = guard.kind }
+  }
+  for (var i = 0usize; i < p.stages.len(); i++) kind = addShared(cx, &mut s, *p.stages.at(i), kind)
+  if (p.style == .Method) keepBeforeKept(s.stages.asMutSlice())
+  for (var i = 0usize; i < s.parts.len(); i++) {
+    if (s.stages.at(i).form == .Keep) s.parts.asMutSlice()[i].how = .Keep
+    if (s.parts.at(i).how == .Call) s.calls++
+    if (s.parts.at(i).how == .Name) s.names++
+  }
+  return .Some(s)
+}
+
+/// Prints the call: the value, for a guard its `pipe`, and the arguments of the stages.
+fn printShared(cx: &mut Cx, shapes: &mut Shapes, p: &Pipe, s: &Shared) -> Frag {
+  var shape = shapeFor(cx, shapes, &s.head, s.parts.asSlice())
+  var at = layoutOf(cx, p)
+  var f = cx.frag()
+  f.str(shapes.nameOf(shape))
+  f.str("(")
+  if (s.head.pipe != NONE) _ = innerTrivia(cx, &mut f, cx.ast.end(s.head.pipe), cx.ast.start(p.source))
+  var isGuarded = !Type.isVariant(&s.head.guard, .None)
+  if (isGuarded) {
+    f.str(shapes.holderName())
+    f.str(" = ")
+  }
+  f.expr(p.source, .Assign)
+  if (isGuarded) {
+    f.str(", ")
+    f.str(shapes.holderName())
+    f.str(".pipe")
+  }
+  var stages = s.stages.asSlice()
+  for (var i = 0usize; i < stages.len; i++) {
+    var from = endBefore(&stages[i], &at)
+    var to = cx.ast.start(stages[i].node)
+    match s.parts.at(i).how {
+      .Call => { closeStage(cx, &mut f, stages, i, &at) },
+      .Name => { if (hasComment(cx, from, to)) _ = trivia(cx, &mut f, from, to) },
+      .Value | .Keep => {
+        f.str(",")
+        if (!trivia(cx, &mut f, from, to)) f.str(" ")
+        f.expr(stages[i].node, .Assign)
+      },
+    }
+  }
+  _ = innerTrivia(cx, &mut f, at.argsEnd, at.end)
+  f.str(")")
+  return f
+}
+
+/// Measured: a single `Effect.asVoid`, or a first stage that stays, gains nothing.
+fn isWorthwhile(s: &Shared) -> bool {
+  return s.stages.at(0).form != .Keep && (s.calls > 0 || s.names > 1)
+}
+
+/// Applies the stages in a function that asks whether the value is one of the library's.
+fn guardPipe(cx: &mut Cx, shapes: &mut Shapes, id: NodeId, p: &Pipe) {
+  if (p.spread || p.stages.len() == 0 || isKnownPipe(cx, p)) return
+  if let .Some(s) = planShared(cx, p) {
+    if (isWorthwhile(&s)) {
+      var f = printShared(cx, shapes, p, &s)
+      if (cx.rw.replace(id, .Call, f)) cx.optimized("pipe", id, "stages applied directly if the value comes from the library")
+      return
+    }
+  }
+  var again = canRunAgain(cx, id)
+  cx.skipped("pipe", id, again ? "the value is not known to come from the library" : "it runs once, so it is not worth testing where the value comes from")
+}
+
+/// Whether a shared function applies more stages directly than nested calls do.
+fn sharePipe(cx: &mut Cx, shapes: &mut Shapes, id: NodeId, p: &Pipe, nested: &Chain) -> bool {
+  if (count(nested.stages.asSlice(), .Keep) == 0) return false
+  for (var i = 0usize; i < nested.stages.len(); i++) {
+    // Another pass changed or removed the stage for the nested form.
+    var callee = calleeOf(cx, nested.stages.at(i).core)
+    if (cx.rw.has(nested.stages.at(i).node) || (callee != NONE && cx.rw.has(callee))) return false
+  }
+  if let .Some(s) = planShared(cx, p) {
+    if (s.calls <= count(nested.stages.asSlice(), .First)) return false
+    var f = printShared(cx, shapes, p, &s)
+    if (cx.rw.replace(id, .Call, f)) cx.optimized("pipe", id, "stages applied directly in a shared function")
+    return true
+  }
+  return false
+}
+
+// ---- the rewrites of whole pipelines
+fn nestPipe(cx: &mut Cx, shapes: &mut Shapes, id: NodeId, p: Pipe) {
   var whole = match plan(cx, &p) {
     .Some(c) => c,
     .None => {
-      if (!p.spread && p.stages.len() > 0 && !isKnownPipe(cx, &p)) {
-        cx.skipped("pipe", id, "the value is not known to come from the library")
-      }
+      guardPipe(cx, shapes, id, &p)
       return
     },
   }
+  if (sharePipe(cx, shapes, id, &p, &whole)) return
   var chain = remaining(cx, &whole)
   var left = chain.stages.len()
   if (left == 0) {
@@ -651,12 +855,13 @@ pub fn run(cx: &mut Cx) {
   var known = Predicates {
     .index = HashMap<str, u32>.new(cx.alloc), .names = Vec<ByteBuf>.new(cx.alloc)
   }
+  var shapes = Shapes.new(cx.alloc)
   for (var id = 0u32; id < cx.ast.len(); id++) {
     if (!isCall(cx, id) || isDecorator(cx.apis, id)) continue
     nameCatchTag(cx, &mut known, id)
     if (cx.rw.has(id)) continue
     match pipeOf(cx.apis, id) {
-      .Some(p) => { nestPipe(cx, id, p) },
+      .Some(p) => { nestPipe(cx, &mut shapes, id, p) },
       .None => { applyAtOnce(cx, id) },
     }
   }
@@ -722,6 +927,20 @@ test "stages are applied directly unless the order of evaluation would show" {
     { "u.pipe(Effect.map(f))" },
     { "Effect.void.pipe(...u)" },
     { "pipe(u, Effect.catchTags({}))" },
+    // Unless it runs once, asking pays for itself if it saves a closure, or two stages.
+    { "() => u.pipe(Effect.map(f))", "() => pipe$2(self$1 = u, self$1.pipe, f)" },
+    { "() => u.pipe(late, Effect.map(f))" },
+    { "() => u.pipe(Effect.asVoid)" },
+    { "() => u.pipe(Schema.annotate(f))" },
+    {
+      "() => u.pipe(Effect.scoped, Effect.exit, late)", "() => pipe$2(self$1 = u, self$1.pipe, late)"
+    },
+    // Two of the same shape. The arguments of the outer one hold the inner one.
+    {
+      "() => u.pipe(Effect.as(u.pipe(Effect.as(1))))", "() => pipe$2(self$1 = u, self$1.pipe, pipe$2(self$1 = u, self$1.pipe, 1))"
+    },
+    // A shared function evaluates all arguments first, so their order does not matter.
+    { "() => load().pipe(Effect.timeout(u), Effect.as(u()))", "() => pipe$1(load(), u, u())" },
     // The library calls them with a receiver, which these could use.
     { "Effect.void.pipe(u.wrap)" },
     { "pipe(u, Imported, function() { return this })" },

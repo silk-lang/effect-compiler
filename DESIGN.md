@@ -16,7 +16,7 @@ source -> syntax.parser -> sema.scope -> sema.api -> passes.* -> emit.printer ->
 | `syntax` | `lexer`, `trivia`, `ident`, `ast`, `parser` | Lossless, immutable tree. Erasable TypeScript is one `Erase` leaf |
 | `sema` | `scope`, `members`, `api`, `values` | Name resolution, captures, facts about effect's API, what an expression can do or be |
 | `emit` | `rewrite`, `printer`, `sourcemap` | Fragments and where they go. Copies source verbatim, applying them |
-| `passes` | `cx`, `gen/*`, `inline`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
+| `passes` | `cx`, `gen/*`, `inline`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `pipe_shared`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
 | `runtime` | `helper` | Text of the `$fx` JavaScript module, generated from Silk |
 | | `specifiers`, `opt_out`, `compile` | File names and import paths, the opt-out comment, one file from source to output |
 | `driver` | `paths`, `failure`, `discover`, `output`, `cache`, `project`, `report`, `unit`, `pool`, `session` | Files, threads, caching. `project` decides version, options and place of the helper for each directory |
@@ -145,6 +145,43 @@ and the receiver the library gives it.
 - A destructured parameter is replaced by property reads only if each property is read once, in the order of the
   pattern, in any case and before anything noticeable. Otherwise the arrow function stays and is called on the spot.
 - Handlers and fallbacks that read a property are evaluated before the first test.
+
+## Pipelines
+
+`passes.pipe` turns `x.pipe(Effect.map(f), Effect.as(1))` into `Effect.as(Effect.map(x, f), 1)`. That moves arguments past
+the stages before them, and is only right if `x` is known to come from the library. Where one of the two fails, a
+function at the end of the module does the same (`pipe_shared`). Pipelines with the same stages share one:
+
+```js
+pipe$1(self$2 = find(id), self$2.pipe, f, Db, db)
+
+var self$2
+function pipe$1(self, pipe, a, b, c) { self$2 = void 0; return pipe === Effect.void.pipe
+  ? Effect.provideService(Effect.map(self, a), b, c)
+  : Reflect.apply(pipe, self, [Effect.map(a), Effect.provideService(b, c)]) }
+```
+
+- **P1** the value, its `pipe` and all arguments are evaluated once, where they were and in the same order. So `null`,
+  getters, proxies and arguments that throw behave as before. The holder is read right after it is written, so
+  arguments and getters that run other pipelines cannot disturb it. If the value is known, there is no holder and no check.
+- **P2** `pipe` is compared with that of a value every supported version exports: `Effect.void`, `Option.void`, `Result.void`
+  or `Stream.empty`. All of these only apply the stages in turn. The first stage that calls the library says which to
+  use. Any other `pipe` gets the closures it would have got.
+- **P3** a function such as `catchTag` asks whether its first argument is an effect to tell its two forms apart. If it
+  is the first stage, the function asks the same first, with `isEffect` or `isStream`. After another stage the kind of
+  the value is known. Functions that look at a later argument are passed as they are written.
+- **P4** functions of the user are passed and stay in a `pipe`, since they can use `this`. So do the calls that record where
+  they are written, such as `withSpan`, which are evaluated there and applied by the function.
+- **P5** only names that are imports are written into a function, since it is outside of all others. Its parameters avoid
+  those names.
+- **P6** code that runs once stays as it is, and so does a pipeline whose first stage would stay, or with nothing to gain but
+  one stage without arguments. `Layer`, `Schema`, `Config`, `HttpClientRequest` and other modules have no check.
+- **P7** a pipeline with a `yield*` of a compiled generator in its arguments belongs to the frame, which has split it. A
+  stage that a frame has stored is applied as it is.
+
+Measured and left out: a check for a single `Effect.asVoid` and for pipelines whose first stage stays, which were no
+faster on one of the engines. Fusing the stages of a checked pipeline is left out too: the closures for the other case
+would need the callbacks as they were, so both forms would have to be printed at each place.
 
 ## Fusion
 

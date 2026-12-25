@@ -1,0 +1,290 @@
+//! Functions that apply the stages of a pipeline to a value. Pipelines with the same
+//! stages, whatever their arguments, share one at the end of the module:
+//!
+//! ```js
+//! pipe$1(self$2 = find(id), self$2.pipe, f, Db, db)
+//!
+//! function pipe$1(self, pipe, a, b, c) {
+//!   self$2 = void 0;
+//!   return pipe === Effect.void.pipe
+//!     ? Effect.provideService(Effect.map(self, a), b, c)
+//!     : Reflect.apply(pipe, self, [Effect.map(a), Effect.provideService(b, c)])
+//! }
+//! ```
+//!
+//! The value, its `pipe` and all arguments are evaluated where they were, in the same
+//! order. Only the library's closures are made later, or not at all, and nobody can
+//! tell when that happens.
+import std.collections.bytes { ByteBuf }
+import std.collections.hashmap { HashMap }
+import std.collections.vec { Vec }
+import std.mem.allocator { AllocRef }
+import base.util { oom, push, put, putNum }
+import emit.rewrite { Frag }
+import passes.cx { Cx }
+import sema.api { Kind, Mod, lastNamed, previousNamed, unwrap }
+import syntax.ast { NONE, NodeId }
+
+pub enum How : u8 {
+  Call, // `Effect.map(f)`: the function names `Effect.map` and gets `f`
+  Name, // `Effect.asVoid`: the function names it
+  Value, // passed to the function, which calls it
+  Keep, // passed to the function, which gives it to `pipe`
+}
+
+pub struct Part {
+  pub how: How,
+  /// What `Call` and `Name` name.
+  pub callee: NodeId,
+  /// The number of arguments of `Call`.
+  pub args: u32,
+}
+
+/// How the shared function knows that `pipe` of a value only applies its arguments in turn.
+pub struct Guard {
+  pub mod: Mod,
+  /// A member of the module whose `pipe` is that of the values the module works with.
+  member: str<'static>,
+  /// The library's own test for such a value, and what one that passes is.
+  test: str<'static>,
+  pub kind: Kind,
+}
+
+/// `Effect`, `Option` and `Result` have one prototype with a `pipe` in common.
+const GUARDS: []const Guard = {
+  { .Effect, "void", "isEffect", .Effect },
+  { .Option, "void", "", .Unknown },
+  { .Result, "void", "", .Unknown },
+  { .Stream, "empty", "isStream", .Stream },
+}
+
+pub fn guardOf(mod: Mod) -> Option<&'static Guard> {
+  for (var i = 0usize; i < GUARDS.len; i++) {
+    if (GUARDS[i].mod == mod) return .Some(&GUARDS[i])
+  }
+  return .None
+}
+
+/// What stands before the stages.
+pub struct Head {
+  /// `Effect` in `Effect.map`, for the guard. NONE if the value is known to come from the library.
+  pub module: NodeId,
+  pub guard: Option<&'static Guard>,
+  /// The guard also has to ask `isEffect` or `isStream`.
+  pub needsTest: bool,
+  /// The callee of `pipe(x, ...)`, or NONE for a method.
+  pub pipe: NodeId,
+}
+
+/// The shared functions of a file.
+pub owned struct Shapes {
+  /// By the text after the name.
+  index: HashMap<str, u32>,
+  texts: Vec<ByteBuf>,
+  names: Vec<ByteBuf>,
+  /// Holds a value while its `pipe` is read. Empty until one is needed.
+  holder: ByteBuf,
+}
+
+impl Shapes {
+  pub fn new(a: AllocRef) -> Self {
+    return Shapes {
+      .index = HashMap<str, u32>.new(a), .texts = Vec<ByteBuf>.new(a), .names = Vec<ByteBuf>.new(a), .holder = ByteBuf.new(a)
+    }
+  }
+
+  pub fn nameOf(self: &Self, shape: u32) -> str {
+    return self.names.at(shape).asStr()
+  }
+
+  /// The variable that takes the value of a guarded pipeline.
+  pub fn holderName(self: &Self) -> str {
+    return self.holder.asStr()
+  }
+}
+
+// ---- names at the end of the module
+/// Writes a member of the library as code outside of all functions can, where imports are
+/// in scope and local names are not. False if `id` does not start with an import.
+fn putImported(cx: &Cx, out: &mut ByteBuf, id: NodeId) -> bool {
+  var at = unwrap(cx.ast, id)
+  if (cx.rw.has(id) || cx.rw.has(at)) return false
+  match cx.ast.node(at) {
+    .Ident => {
+      var sym = cx.scopes.symbol(at)
+      if (sym == NONE || cx.scopes.info(sym).kind != .Import) return false
+      put(out, cx.text(at))
+      return true
+    },
+    .Member { object, property, .. } => {
+      if (!putImported(cx, out, object)) return false
+      put(out, ".")
+      match cx.rw.fragOf(property) {
+        .Some(renamed) => { put(out, renamed.text.asStr()) },
+        .None => { put(out, cx.text(property)) },
+      }
+      return true
+    },
+    _ => {},
+  }
+  return false
+}
+
+pub fn isImported(cx: &Cx, id: NodeId) -> bool {
+  var ignored = ByteBuf.new(cx.alloc)
+  return putImported(cx, &mut ignored, id)
+}
+
+fn isImportName(cx: &Cx, name: str) -> bool {
+  for (var sym = lastNamed(cx.apis, name); sym != NONE; sym = previousNamed(cx.apis, sym)) {
+    if (cx.scopes.info(sym).kind == .Import) return true
+  }
+  return false
+}
+
+/// `base` as a parameter, which must not hide an import.
+fn parameter(cx: &Cx, base: str) -> ByteBuf {
+  var name = ByteBuf.new(cx.alloc)
+  put(&mut name, base)
+  while (isImportName(cx, name.asStr())) put(&mut name, "$")
+  return name
+}
+
+const LETTERS: str = "abcdefghijklmnopqrstuvwxyz"
+
+/// `a` to `z`, then `a1` and so on.
+fn letter(cx: &Cx, i: u32) -> ByteBuf {
+  var base = ByteBuf.new(cx.alloc)
+  put(&mut base, LETTERS[i % 26..i % 26 + 1])
+  if (i >= 26) putNum(&mut base, i / 26)
+  return parameter(cx, base.asStr())
+}
+
+// ---- the text of a function
+owned struct Writer {
+  params: ByteBuf,
+  count: u32,
+  /// The stages applied so far, one inside the other.
+  nested: ByteBuf,
+  /// The stages as they were written.
+  stages: ByteBuf,
+}
+
+fn putEach(out: &mut ByteBuf, parts: []const str) {
+  for (var i = 0usize; i < parts.len; i++) put(out, parts[i])
+}
+
+/// Adds `count` parameters and returns their names in a list.
+fn addParams(cx: &Cx, w: &mut Writer, count: u32) -> ByteBuf {
+  var names = ByteBuf.new(cx.alloc)
+  for (var i = 0u32; i < count; i++) {
+    var name = letter(cx, w.count)
+    w.count++
+    putEach(&mut names, [_]str { i > 0 ? ", " : "", name.asStr() }[..])
+  }
+  putEach(&mut w.params, [_]str { count > 0 ? ", " : "", names.asStr() }[..])
+  return names
+}
+
+/// Puts what was applied so far between `before` and `after`.
+fn wrap(cx: &Cx, w: &mut Writer, before: str, after: []const str) {
+  var next = ByteBuf.new(cx.alloc)
+  putEach(&mut next, [_]str { before, w.nested.asStr() }[..])
+  putEach(&mut next, after)
+  w.nested = next
+}
+
+/// A stage that names a function of the library.
+fn addNamed(cx: &Cx, w: &mut Writer, part: &Part) {
+  var callee = ByteBuf.new(cx.alloc)
+  _ = putImported(cx, &mut callee, part.callee)
+  put(&mut w.stages, callee.asStr())
+  var args = addParams(cx, w, part.args)
+  if (part.how == .Call) putEach(&mut w.stages, [_]str { "(", args.asStr(), ")" }[..])
+  put(&mut callee, "(")
+  wrap(cx, w, callee.asStr(), [_]str { part.args > 0 ? ", " : "", args.asStr(), ")" }[..])
+}
+
+/// A stage that is a parameter. `joins`: it goes to the same `pipe` as the one before it.
+fn addPassed(cx: &Cx, w: &mut Writer, part: &Part, joins: bool, pipe: NodeId) {
+  var value = addParams(cx, w, 1)
+  put(&mut w.stages, value.asStr())
+  if (part.how == .Value) {
+    put(&mut value, "(")
+    wrap(cx, w, value.asStr(), [_]str { ")" }[..])
+  } else if (joins) {
+    w.nested.truncate(w.nested.len() - 1)
+    putEach(&mut w.nested, [_]str { ", ", value.asStr(), ")" }[..])
+  } else if (pipe == NONE) {
+    putEach(&mut w.nested, [_]str { ".pipe(", value.asStr(), ")" }[..])
+  } else {
+    var callee = ByteBuf.new(cx.alloc)
+    _ = putImported(cx, &mut callee, pipe)
+    put(&mut callee, "(")
+    wrap(cx, w, callee.asStr(), [_]str { ", ", value.asStr(), ")" }[..])
+  }
+}
+
+/// Everything after the name of the function.
+fn textOf(cx: &Cx, head: &Head, parts: &[Part], holder: str) -> ByteBuf {
+  var self = parameter(cx, "self")
+  var pipe = parameter(cx, "pipe")
+  var w = Writer {
+    .params = ByteBuf.new(cx.alloc), .count = 0, .nested = ByteBuf.new(cx.alloc), .stages = ByteBuf.new(cx.alloc)
+  }
+  put(&mut w.nested, self.asStr())
+  for (var i = 0usize; i < parts.len; i++) {
+    if (i > 0) put(&mut w.stages, ", ")
+    match parts[i].how {
+      .Call | .Name => { addNamed(cx, &mut w, &parts[i]) },
+      .Value | .Keep => {
+        addPassed(cx, &mut w, &parts[i], i > 0 && parts[i - 1].how == .Keep, head.pipe)
+      },
+    }
+  }
+  var out = ByteBuf.new(cx.alloc)
+  match head.guard {
+    .Some(guard) => {
+      var module = ByteBuf.new(cx.alloc)
+      _ = putImported(cx, &mut module, head.module)
+      putEach(&mut out, [_]str { "(", self.asStr(), ", ", pipe.asStr(), w.params.asStr(), ") { ", holder }[..])
+      putEach(&mut out, [_]str { " = void 0; return ", pipe.asStr(), " === ", module.asStr() }[..])
+      putEach(&mut out, [_]str { ".", guard.member, ".pipe" }[..])
+      if (head.needsTest) putEach(&mut out, [_]str { " && ", module.asStr(), ".", guard.test, "(", self.asStr(), ")" }[..])
+      putEach(&mut out, [_]str { " ? ", w.nested.asStr(), " : Reflect.apply(", pipe.asStr(), ", ", self.asStr() }[..])
+      putEach(&mut out, [_]str { ", [", w.stages.asStr(), "]) }" }[..])
+    },
+    .None => {
+      putEach(&mut out, [_]str { "(", self.asStr(), w.params.asStr(), ") { return ", w.nested.asStr(), " }" }[..])
+    },
+  }
+  return out
+}
+
+fn declare(cx: &mut Cx, keyword: str, name: str, rest: str) {
+  var f = cx.frag()
+  f.str(keyword)
+  f.str(name)
+  f.str(rest)
+  push<Frag>(&mut cx.rw.tail, f)
+}
+
+/// The function for these stages, which this declares if no pipeline before had them.
+pub fn shapeFor(cx: &mut Cx, shapes: &mut Shapes, head: &Head, parts: &[Part]) -> u32 {
+  if (!Type.isVariant(&head.guard, .None) && shapes.holder.len() == 0) {
+    shapes.holder = cx.fresh("self")
+    declare(cx, "var ", shapes.holder.asStr(), "")
+  }
+  var text = textOf(cx, head, parts, shapes.holder.asStr())
+  if let .Some(known) = shapes.index.get(&text.asStr()) { return *known }
+  var name = cx.fresh("pipe")
+  declare(cx, "function ", name.asStr(), text.asStr())
+  var shape = @cast<u32>(shapes.names.len())
+  match shapes.index.insert(text.asStr(), shape) {
+    .Ok(_) => {},
+    .Err(_) => { oom() },
+  }
+  push<ByteBuf>(&mut shapes.texts, text)
+  push<ByteBuf>(&mut shapes.names, name)
+  return shape
+}

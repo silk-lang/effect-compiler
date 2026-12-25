@@ -88,8 +88,8 @@ These may differ:
 - the `name` of a function that the library leaves empty. A matcher compiled to a function, a function returned from a
   matcher that has only a fallback and, on Bun, one made by `Effect.fnUntraced` take the name of their variable
 - the message of the `TypeError` for a value that is not iterable, in `yield*` or in a `for...of` with a `yield*` in its
-  body, and for calling something that is not a function with a `yield*` in its arguments. On Bun messages of
-  engine errors quote source text, which differs in compiled code
+  body, for calling something that is not a function with a `yield*` in its arguments, and for a pipeline on a value
+  that has no `pipe`. On Bun messages of engine errors quote source text, which differs in compiled code
 - on Bun, when and how often an object used as computed key next to a `yield*` is converted to a string. Compiled
   code does it as node does
 - when destructured and default parameters of `Effect.fn` and `Effect.fnUntraced` are read, if the fiber lets others
@@ -98,7 +98,8 @@ These may differ:
 - on Bun, recursion that would overflow the stack can run without end instead when it passes through a compiled
   matcher or `Option` pipeline, since Bun turns the last call of a function into a jump
 - how long memory is held: a parameter that a generator reassigns keeps its first value for as long as the effect is
-  referenced
+  referenced, and if an argument of a pipeline throws, its value is kept until the file runs another one
+- how often a proxy around an effect is asked for the key that marks effects, when it is the value of a pipeline
 - how often `_tag`, or the field given to `Match.discriminator`, is read when a stage names several tags. This shows
   only if it is a getter with side effects
 - `this` in a function that stays in a `pipe`: the array of the remaining stages, which can be shorter
