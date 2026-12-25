@@ -172,7 +172,8 @@ Where little or nothing is gained:
 - Time spent inside the library: streams, `HttpApi`, schema decoding, building layers.
 - `Effect.fn("name")`, about 1.1 to 1.2, because the span and the captured stack cost more than the body.
 - Generators that mostly compute between yields.
-- Pipelines with default options, as combining stages would move yield points.
+- Running pipelines with default options, as combining stages would move yield points. Only building them gets faster.
+- Pipelines on a value that turns out not to be the library's. The check makes them up to 0.1 µs slower.
 - Start-up. Loading a program and running it once took the same time before and after, bundled or not.
 
 No case was found that is reliably slower, among the workloads above and 63 small shapes of code timed on both engines.
