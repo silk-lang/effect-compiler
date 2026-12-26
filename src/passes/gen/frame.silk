@@ -195,7 +195,7 @@ pub fn lower(cx: &mut Cx, site: &Site) -> bool {
   var b = Body.new(cx, site)
   bindCaptures(&mut b, site, &positions)
   findYields(&mut b)
-  lowerFunction(&mut b, &params, positions.args, site.form == .GenSelf ? positions.receiver : NONE)
+  lowerFunction(&mut b, &params, positions.args, site.form == .GenSelf ? positions.receiver : NONE, &site.branches)
   if (b.reason.len > 0) return reject(cx, site, b.reason)
   var p = plan(&mut b)
   if (b.reason.len > 0) return reject(cx, site, b.reason)
@@ -351,9 +351,11 @@ static if (Build.isTest) {
     },
     { "`delete` of an optional chain", "delete p?.[yield* f(p)]", "" },
     { "a disposed resource", "using a = p\nyield* f(a)", "" },
-    { "a branch a bundler may drop", "if (process.env.A === '1' && p) yield* f(p)", "" },
+    { "a branch a bundler may drop", "if (process.env.A === '1' && p) yield* f(import('x'))", "" },
+    { "an exit a bundler may decide", "if (!import.meta.env.A) return 1\nyield* f(import('x'))", "" },
     {
-      "an exit a bundler may decide", "const isA = !import.meta.env.A\nif (isA) return 1\nyield* f(p)", ""
+      "a condition a bundler could not see in a slot",
+      "const isA = process.env.A\nyield* f(p)\nreturn () => isA ? import('x') : p", ""
     },
   }
 

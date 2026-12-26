@@ -10,7 +10,7 @@ import passes.cx { Cx }
 import sema.api {
   ApiCall, callOf, hasSpread, isApi, isHarmless, isYieldable, lastNamed, previousNamed, unwrap
 }
-import sema.build_time { isDroppableLoad }
+import sema.build_time { Conditions }
 import sema.scope { FuncFacts, Symbol, SymbolId, captures, contains, factsOf, isConstant, isInitialized }
 import syntax.ast { FN_ASYNC, FN_GENERATOR, List, MEMBER_COMPUTED, NONE, NodeId }
 test import sema.api
@@ -36,6 +36,8 @@ pub owned struct Site {
   pub captures: Vec<SymbolId>,
   /// Why the body only works where it is, or an empty string if it can move.
   pub anchor: str<'static>,
+  /// Statements and expressions of the body with parts that bundlers may drop. See `sema.build_time`.
+  pub branches: Vec<NodeId>,
   pub facts: FuncFacts,
 }
 
@@ -248,11 +250,14 @@ fn problem(cx: &Cx, func: NodeId, facts: &FuncFacts, names: &Vec<SymbolId>) -> s
 }
 
 /// See `Site.anchor`.
-fn anchorOf(cx: &Cx, func: NodeId, facts: &FuncFacts, names: &Vec<SymbolId>) -> str<'static> {
+fn anchorOf(cx: &Cx, func: NodeId, facts: &FuncFacts, names: &Vec<SymbolId>, conditions: &mut Conditions, branches: &Vec<NodeId>) -> str<'static> {
   if (facts.usesPrivateName) return "uses a #private name"
   if (inNamespace(cx, func)) return "inside a TypeScript namespace"
-  if (isDroppableLoad(cx.apis, func)) return "loads a module in a branch that bundlers may drop"
+  if (conditions.isDroppableLoad(func)) return "loads a module in a branch that bundlers may drop"
   for (var i = 0usize; i < names.len(); i++) {
+    if (branches.len() > 0 && conditions.isInlined(*names.at(i))) {
+      return "captures a constant that may tell bundlers to drop a branch"
+    }
     var reason = captureProblem(cx, func, *names.at(i))
     if (reason.len > 0) return reason
   }
@@ -275,6 +280,7 @@ pub fn collect(cx: &mut Cx) -> Vec<Site> {
   }
   sortBy(found.asMutSlice(), byStart)
   var sites = Vec<Site>.new(cx.alloc)
+  var conditions = Conditions.new(cx.apis)
   for (var i = 0usize; i < found.len(); i++) {
     var c = *found.at(i)
     var names = captures(cx.alloc, cx.ast, cx.scopes, c.func)
@@ -284,7 +290,8 @@ pub fn collect(cx: &mut Cx) -> Vec<Site> {
       cx.skipped("gen", c.call, reason)
       continue
     }
-    var anchor = anchorOf(cx, c.func, &facts, &names)
+    var branches = conditions.branches(c.func)
+    var anchor = anchorOf(cx, c.func, &facts, &names, &mut conditions, &branches)
     if (anchor.len > 0) names.clear()
     push<Site>(&mut sites, Site {
       .form = c.form,
@@ -293,6 +300,7 @@ pub fn collect(cx: &mut Cx) -> Vec<Site> {
       .selfArg = c.selfArg,
       .captures = names,
       .anchor = anchor,
+      .branches = branches,
       .facts = facts,
     })
   }
@@ -532,7 +540,7 @@ pub fn install(cx: &mut Cx, site: &Site, sig: &Signature, effect: &Frag, locals:
 
 test "reasons a generator has to stay where it is" {
   var a = testAlloc()
-  var cases: [13][2]str = {
+  var cases: [14][2]str = {
     {
       "(x) => { const y = 1; return Effect.gen(function*() { return x + y }) }",
       ""
@@ -585,8 +593,12 @@ test "reasons a generator has to stay where it is" {
       "() => DEV ? Effect.gen(function*() { return yield* load(() => import('x')) }) : 1",
       "loads a module in a branch that bundlers may drop"
     },
+    {
+      "() => { const dev = !!DEV; return Effect.gen(function*() { return dev ? import('x') : 1 }) }",
+      "captures a constant that may tell bundlers to drop a branch"
+    },
   }
-  for (var i = 0usize; i < 13; i++) {
+  for (var i = 0usize; i < 14; i++) {
     var src = ByteBuf.new(a)
     put(&mut src, "import { Effect } from \"effect\"\nexport default ")
     put(&mut src, cases[i][0])

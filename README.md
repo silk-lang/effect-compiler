@@ -181,6 +181,10 @@ Three other programs with at most 3 typed errors per run showed no difference be
   it, a changed file loses the comment that names its old map.
 - Parameter decorators are errors. Other decorators are kept as written, so the runtime or a later build step has to
   support them.
+- Bundlers drop branches on constants such as `process.env.NODE_ENV` from the output as they do from the source, so a
+  module that only development needs may be missing. One exception is a condition with a member of an `enum`, which
+  esbuild and Bun only know in TypeScript source. Members of a `const enum` are written as their values, but only in the
+  file that declares it. The other is Rollup, which can keep the chunk of an `import()` that nothing runs.
 - Relative paths outside imports, such as `new URL("./worker.ts", import.meta.url)`, are not renamed.
 - Code nested more than 1000 levels deep, or a chain of more than 50000 operators, calls, casts or `else if` branches, is
   refused with "Nested too deeply". Chains of tens of thousands that are accepted can take up to half a minute.
@@ -219,6 +223,8 @@ Where little or nothing is gained:
 - Time spent inside the library: streams, `HttpApi`, schema decoding, building layers.
 - `Effect.fn("name")`, about 1.1 to 1.2, because the span and the captured stack cost more than the body.
 - Generators that mostly compute between yields.
+- Generators with a branch on something like `process.env.NODE_ENV` that uses another module than effect. The branch has
+  to stay one for bundlers, so most of these are not compiled to step functions.
 - Running pipelines with default options, as combining stages would move yield points. Only building them gets faster.
 - Pipelines on a value that turns out not to be the library's. The check makes them up to 0.1 µs slower.
 - Start-up. Loading a program and running it once took the same time before and after, bundled or not.

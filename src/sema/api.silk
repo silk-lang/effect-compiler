@@ -332,6 +332,14 @@ fn importTarget(x: &Apis, sym: SymbolId) -> Target {
   return .None
 }
 
+/// The name `sym` is imported from the library.
+pub fn isLibraryImport(x: &Apis, sym: SymbolId) -> bool {
+  for (var i = 0usize; i < x.imports.len(); i++) {
+    if (x.imports.at(i).symbol == sym) return true
+  }
+  return false
+}
+
 /// The key that `name` is bound to in `const { key: name } = init`. None for
 /// nested patterns, defaults and rest elements.
 fn destructuredKey(x: &Apis, name: NodeId) -> Option<Span> {

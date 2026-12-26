@@ -6,7 +6,7 @@ import passes.gen.frame_expr {
   condition, core, endsInCall, isAnonymous, isOperandCall, lower, lowerEffect, operandCode
 }
 import passes.gen.frame_ir { Body, CellId, Code, LabelId, LateExit, Loop, Part, Target }
-import sema.build_time { canLeave, conditionOf, isBuildTime }
+import sema.build_time { Conditions, canLeave, conditionOf }
 import sema.scope { contains, isConstant }
 import syntax.ast { List, NONE, NodeId, VarKind }
 
@@ -975,25 +975,32 @@ fn isHotBeside(b: &Body, id: NodeId, test: NodeId) -> bool {
   return false
 }
 
-/// A yield or a way past one depends on a condition bundlers can decide. In a step function
-/// the branch would stay, and so would what it imports. See `sema.build_time`.
-fn hasDroppableYield(b: &Body) -> bool {
-  var stack = Vec<NodeId>.new(b.alloc)
-  b.ast.children(b.func, &mut stack)
-  while (true) {
-    var id = match stack.pop() {
-      .Some(top) => top,
-      .None => { return false },
-    }
-    if (id == NONE || Type.isVariant(b.ast.node(id), .Func)) continue
-    var test = conditionOf(b.apis, id)
-    if (test != NONE) {
-      var isStatement = Type.isVariant(b.ast.node(id), .If)
-      var matters = isHotBeside(b, id, test) || (isStatement && canLeave(b.apis, id))
-      if (matters && isBuildTime(b.apis, test)) return true
-    }
-    b.ast.children(id, &mut stack)
+/// `branch` belongs to a function inside the generator.
+fn isInner(b: &Body, branch: NodeId) -> bool {
+  var up = branch
+  while (!Type.isVariant(b.ast.node(up), .Func)) up = b.scopes.parent(up)
+  return up != b.func
+}
+
+/// The generator has a constant that bundlers may put in place of its name. In a slot they cannot.
+fn hasInlined(b: &Body) -> bool {
+  var conditions = Conditions.new(b.apis)
+  for (var i = 0u32; i < b.scopes.symbols.len(); i++) {
+    var scope = b.scopes.info(i).scope
+    if (scope != NONE && b.scopes.scopes.at(scope).func == b.func && conditions.isInlined(i)) return true
   }
+  return false
+}
+
+/// A bundler could no longer drop one of `branches`: a yield or a way past one depends on it,
+/// so it would become a `case`, or it may depend on a constant that gets a slot.
+fn losesBranch(b: &Body, branches: &Vec<NodeId>) -> bool {
+  for (var i = 0usize; i < branches.len(); i++) {
+    var id = *branches.at(i)
+    if (isHotBeside(b, id, conditionOf(b.apis, id))) return true
+    if (canLeave(b.apis, id) && !isInner(b, id)) return true
+  }
+  return branches.len() > 0 && hasInlined(b)
 }
 
 // ---- the whole function
@@ -1070,9 +1077,10 @@ fn isSimple(b: &Body, params: &Vec<NodeId>) -> bool {
 
 /// Lowers the body. Parameter `i` is initial value `firstParam + i`. If `options`
 /// is not NONE, `this` comes from the `self` of that initial value.
-pub fn lowerFunction(b: &mut Body, params: &Vec<NodeId>, firstParam: u32, options: u32) {
-  if (hasDroppableYield(b)) {
-    b.fail("a yield in a branch that bundlers may drop")
+/// `branches` are those of the site.
+pub fn lowerFunction(b: &mut Body, params: &Vec<NodeId>, firstParam: u32, options: u32, branches: &Vec<NodeId>) {
+  if (losesBranch(b, branches)) {
+    b.fail("a branch that bundlers may drop")
     return
   }
   var top = b.openRegion(.Scope, NONE)

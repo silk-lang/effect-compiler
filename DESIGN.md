@@ -87,8 +87,11 @@ Rules for moving a body to module level (L) and building a frame (F):
   and the receiver of the call for `fn` and `fnUntraced`.
 - **L6** code with an `import()` or `require()` does not leave a branch that a bundler may drop, as with `process.env.DEV`
   defined to a constant. esbuild and Bun look for the module before they remove unused functions, so one that is only
-  there in development would break the build. `sema.build_time` decides which conditions those are: environment
-  variables, `import.meta`, undeclared globals, imported names, and constants made from them.
+  there in development would break the build. Neither does a body with such a branch inside if it captures a constant
+  that bundlers may inline, as `const isDev = process.env.DEV === "1"`, which would become a parameter.
+  `sema.build_time` decides which conditions those are: environment variables, `import.meta`, undeclared globals,
+  `feature()` of `bun:bundle`, imported names, and constants made from them. Values that no bundler replaces are not, such
+  as `process.argv` or the result of `performance.now()`.
 - **F1** no yield inside `try` or in the scope of `using`.
 - **F2** `for...of` closes its iterator on `break`, `return`, an outer `continue` and a throw in the body, but
   never when a yielded effect fails or is interrupted.
@@ -113,12 +116,16 @@ Rules for moving a body to module level (L) and building a frame (F):
   word. Then traces show `load$1`.
 
   Measured and left out: creating each step on first use as a method `{ load(v) { ... } }.load`. It also names generator
-  frames on Bun, but creating an effect takes 8% longer there.
+  frames on Bun, but creating an effect takes 8% longer there. Also left out: the statement at the end of the module.
+  Rollup would then see the value of a `const` above it in more places, but effects that run while the module loads
+  would have no names.
 
 - **F9** an operand or result that ends in a call is stored in the step's argument before it is returned, as in
   `v = f(x); this.pc = 2; return v`. Bun would make it a tail call and lose the user's line from the trace.
 - **F10** no yield depends on a condition as in L6, nor follows a `return` that does. The branch would become a `case`,
-  which esbuild and Bun keep. A lifted generator has the branches of the source.
+  which esbuild and Bun keep. If a branch without a yield does, the body has no constant that bundlers may inline, since
+  they could not see it in a slot. This is only about branches that use a module, by `import()`, `require()` or a name
+  from another module than the library. A lifted generator has the branches of the source.
 
 An operand not proven to be an effect goes through `$fx.y(x)`, which handles every iterable.
 
