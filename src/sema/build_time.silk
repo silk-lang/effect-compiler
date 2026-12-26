@@ -130,26 +130,6 @@ pub fn conditionOf(x: &Apis, id: NodeId) -> NodeId {
   }
 }
 
-/// `if (test) return` and the like: a `return`, `throw` or jump of the function around `id`,
-/// after which a bundler may drop the statements that follow.
-pub fn canLeave(x: &Apis, id: NodeId) -> bool {
-  if (!Type.isVariant(x.ast.node(id), .If)) return false
-  var stack = Vec<NodeId>.new(x.alloc)
-  push<NodeId>(&mut stack, id)
-  while (true) {
-    var at = match stack.pop() {
-      .Some(top) => top,
-      .None => { return false },
-    }
-    if (at == NONE) continue
-    match x.ast.node(at) {
-      .Return { .. } | .Throw { .. } | .Break { .. } | .Continue { .. } => { return true },
-      .Func { .. } | .Class { .. } => {},
-      _ => { x.ast.children(at, &mut stack) },
-    }
-  }
-}
-
 fn isRequire(x: &Apis, id: NodeId) -> bool {
   return Type.isVariant(x.ast.node(id), .Ident) && x.ast.text(x.src, id) == "require"
 }
@@ -204,15 +184,49 @@ fn isUsedIn(x: &Apis, uses: &Vec<u32>, id: NodeId) -> bool {
   return low < uses.len() && *uses.at(low) < x.ast.end(id)
 }
 
+/// A statement or expression with parts that a bundler may drop.
+pub struct Branch {
+  pub id: NodeId,
+  /// `if (test) return` and the like, after which it may also drop the statements that follow.
+  pub canLeave: bool,
+}
+
 pub owned struct Conditions<'a> {
   x: &'a Apis<'a>,
   /// Values of the expressions seen so far. Unknown while in progress.
   memo: HashMap<NodeId, Value>,
+  /// Per node, whether a `return`, `throw` or jump of the function around it is inside. Empty until needed.
+  exits: Vec<bool>,
 }
 
 impl<'a> Conditions<'a> {
   pub fn new(x: &'a Apis<'a>) -> Conditions<'a> {
-    return Conditions<'a> { .x = x, .memo = HashMap<NodeId, Value>.new(x.alloc) }
+    return Conditions<'a> {
+      .x = x, .memo = HashMap<NodeId, Value>.new(x.alloc), .exits = Vec<bool>.new(x.alloc)
+    }
+  }
+
+  /// Goes up from every exit once, as a chain of `else if` has all later branches inside each one.
+  fn findExits(self: &mut Self) {
+    var x = self.x
+    for (var i = 0u32; i < x.ast.len(); i++) push<bool>(&mut self.exits, false)
+    for (var i = 0u32; i < x.ast.len(); i++) {
+      match x.ast.node(i) {
+        .Return { .. } | .Throw { .. } | .Break { .. } | .Continue { .. } => {},
+        _ => { continue },
+      }
+      for (var at = i; at != NONE && !*self.exits.at(at); at = x.scopes.parent(at)) {
+        if (Type.isVariant(x.ast.node(at), .Func) || Type.isVariant(x.ast.node(at), .Class)) break
+        self.exits.asMutSlice()[at] = true
+      }
+    }
+  }
+
+  /// After `id`, as in `if (test) return`, a bundler may drop the statements that follow.
+  fn canLeave(self: &mut Self, id: NodeId) -> bool {
+    if (!Type.isVariant(self.x.ast.node(id), .If)) return false
+    if (self.exits.len() == 0) self.findExits()
+    return *self.exits.at(id)
   }
 
   fn remember(self: &mut Self, id: NodeId, value: Value) {
@@ -319,9 +333,9 @@ impl<'a> Conditions<'a> {
 
   /// The branches in `func`, those of functions inside it included, that a bundler may drop
   /// together with modules they use, or after which it may drop the rest.
-  pub fn branches(self: &mut Self, func: NodeId) -> Vec<NodeId> {
+  pub fn branches(self: &mut Self, func: NodeId) -> Vec<Branch> {
     var x = self.x
-    var found = Vec<NodeId>.new(x.alloc)
+    var found = Vec<Branch>.new(x.alloc)
     var uses = Vec<u32>.new(x.alloc)
     var hasUses = false
     var stack = Vec<NodeId>.new(x.alloc)
@@ -345,8 +359,9 @@ impl<'a> Conditions<'a> {
       for (var i = first; i < stack.len() && !matters; i++) {
         matters = *stack.at(i) != test && isUsedIn(x, &uses, *stack.at(i))
       }
-      if (matters || canLeave(x, id)) {
-        push<NodeId>(&mut found, id)
+      var canLeave = self.canLeave(id)
+      if (matters || canLeave) {
+        push<Branch>(&mut found, Branch { .id = id, .canLeave = canLeave })
         continue
       }
       // Nothing inside matters either.
@@ -365,7 +380,7 @@ impl<'a> Conditions<'a> {
     for (var i = 0u32; i < list.len; i++) {
       var at = self.x.ast.item(list, i)
       if (at == child) return false
-      if (self.isDecided(at) && canLeave(self.x, at)) return true
+      if (self.isDecided(at) && self.canLeave(at)) return true
     }
     return false
   }
