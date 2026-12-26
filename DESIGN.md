@@ -34,6 +34,8 @@ Imports point only upwards in this table: a layer uses those above it. Silk reje
 - Module-level declarations go to `cx.rw.tail` and are only `function` declarations or `var x`.
   Both exist before the module body runs, which import cycles depend on. The one statement added elsewhere is
   described under F8.
+- Source maps mark a declaration at the end that holds no source, such as a shared pipe function, as text without an
+  origin. Coverage tools would report any place given to it as code that no test runs.
 - Names come from `cx.fresh(base)`. Generated code refers to the helper as `$fx` in text written with `frag.code`, and
   sets `cx.rw.needsHelper`. Text from the source goes through `frag.str`. A file that uses the name `$fx` itself gets
   another name for the import.
@@ -52,7 +54,7 @@ initialisation order, and with default options the exact places where fibers yie
 May change: text of JavaScript stack frames, see F8, `toString`/`inspect` output of
 an effect, how often a custom `Scheduler.shouldYield` or `Tracer.context` hook is called, code whose
 property getters interrupt the fiber evaluating them, and when a library call throws that is given values its
-types forbid.
+types forbid, or in a pipeline whether it does.
 
 Rewrites that move yield points are correct in every other respect and run only with `--relaxed-scheduling`,
 see "Fusion".
@@ -166,12 +168,17 @@ function pipe$1(self, pipe, a, b, c) { self$2 = void 0; return pipe === Effect.v
   arguments and getters that run other pipelines cannot disturb it. If the value is known, there is no holder and no check.
 - **P2** `pipe` is compared with that of a value every supported version exports: `Effect.void`, `Option.void`, `Result.void`
   or `Stream.empty`. All of these only apply the stages in turn. The first stage that calls the library says which to
-  use. Any other `pipe` gets the closures it would have got.
+  use, by the kind of value it takes. If that is another than its module's, as for `Stream.unwrap` and `Effect.fromOption`,
+  the pipeline stays as it is (`takesOther`). So does one on a function or class written in place, which the holder would
+  give a name. Any other `pipe` gets the closures it would have got. If other code replaces `pipe` on the library's
+  prototype, both sides of the comparison are the replacement, and it is not called. The public API has no way to tell.
 - **P3** a function such as `catchTag` asks whether its first argument is an effect to tell its two forms apart. If it
   is the first stage, the function asks the same first, with `isEffect` or `isStream`. After another stage the kind of
   the value is known. Functions that look at a later argument are passed as they are written.
 - **P4** functions of the user are passed and stay in a `pipe`, since they can use `this`. So do the calls that record where
-  they are written, such as `withSpan`, which are evaluated there and applied by the function.
+  they are written, such as `withSpan`, which are evaluated there and applied by the function. The `pipe` for a stage that
+  stays is looked up on the value before it. So the stage before stays too if it can return what a callback or an argument
+  gave it, which may have a `pipe` of its own: `Option.flatMap`, `Effect.flatMapEager` and others (`returnsGiven`).
 - **P5** only names that are imports are written into a function, since it is outside of all others. Its parameters avoid
   those names.
 - **P6** code that runs once stays as it is, and so does a pipeline whose first stage would stay, or with nothing to gain but
@@ -179,9 +186,15 @@ function pipe$1(self, pipe, a, b, c) { self$2 = void 0; return pipe === Effect.v
 - **P7** a pipeline with a `yield*` of a compiled generator in its arguments belongs to the frame, which has split it. A
   stage that a frame has stored is applied as it is.
 
-Measured and left out: a check for a single `Effect.asVoid` and for pipelines whose first stage stays, which were no
-faster on one of the engines. Fusing the stages of a checked pipeline is left out too: the closures for the other case
-would need the callbacks as they were, so both forms would have to be printed at each place.
+Measured and left out:
+
+- a check for a single `Effect.asVoid` and for pipelines whose first stage stays, which were no faster on one of the
+  engines;
+- `Reflect.apply(pipe, value, [f])` for the stages that stay, which would allow any stage before them. On Bun it was
+  slower than the original.
+
+Fusing the stages of a checked pipeline is left out too: the closures for the other case would need the callbacks as they
+were, so both forms would have to be printed at each place.
 
 ## Fusion
 
@@ -201,7 +214,8 @@ Rules for sharing a callback:
 - **S2** the value of `as` and `succeed` is evaluated once, when the effect is made, in the order written.
 - **S3** a callback is taken apart only if it is an arrow function whose parameter is a plain name. It gets a block
   of its own, so callbacks do not see each other's names. Blocks that `return` can only come last, and
-  those with a `var` or a function declaration are left alone.
+  those with a `var` or a function declaration are left alone. So are those that return a function or class written in
+  place, which a variable would give a name.
 - **S4** a function given by name is called only if it is a function of this file or of the library.
 - **S5** an effect that was no `Exit` does not become one, since the library starts fibers only for the others.
 - **S6** an expression that contains a `yield*` of the generator around it is left alone, because it was split.

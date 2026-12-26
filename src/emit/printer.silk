@@ -14,6 +14,9 @@ test import syntax.parser { parse }
 
 const BOM: str = "\xEF\xBB\xBF"
 
+/// The source offset of text that no source stands for.
+pub const NOWHERE: u32 = 0xFFFFFFFF
+
 /// Output offset `out` comes from source offset `src`. Text between two
 /// segments is a verbatim copy when `copied`, otherwise generated.
 pub struct Segment {
@@ -401,8 +404,8 @@ impl<'a> Printer<'a> {
     if (next < self.src.len && !endsLine(self.src[next])) put(&mut self.out, "\n")
   }
 
-  /// Offset of the last byte that is no blank, for text that has no place of its own. Tools drop a
-  /// position past the last line.
+  /// Offset of the last byte that is no blank, for the end of the file. Tools drop a position past the
+  /// last line.
   fn lastPlace(self: &Self) -> u32 {
     var at = self.src.len
     while (at > 0 && (isBlank(self.src[at - 1]) || endsLine(self.src[at - 1]))) at--
@@ -411,11 +414,21 @@ impl<'a> Printer<'a> {
 
   /// Gives generated text of the declaration at `marks` a place in its own function. Text on the line of
   /// a piece that follows, as in `$fx.each(rows)`, belongs to that piece, other text to the piece before.
+  /// A declaration without pieces has no place: any other would show up in stack traces, and as code
+  /// that no test covers.
   fn place(self: &mut Self, marks: usize) {
     var none = @cast<u32>(self.src.len)
     var made = Vec<Segment>.new(self.alloc)
-    for (var i = marks; i < self.segments.len(); i++) push<Segment>(&mut made, *self.segments.at(i))
+    var placed = false
+    for (var i = marks; i < self.segments.len(); i++) {
+      placed = placed || self.segments.at(i).src != none
+      push<Segment>(&mut made, *self.segments.at(i))
+    }
     self.segments.truncate(marks)
+    if (!placed) {
+      if (made.len() > 0) push<Segment>(&mut self.segments, { made.at(0).out, NOWHERE, false })
+      return
+    }
     var before = none
     var next = 0usize
     var line = 0u32 // where the line of the piece at `next` starts
@@ -433,7 +446,6 @@ impl<'a> Printer<'a> {
         while (line > seg.out && !endsLine(self.out.asStr()[line - 1])) line--
       }
       var after = next < made.len() ? made.at(next).src : before
-      if (after == none) after = self.lastPlace()
       if (before == none) before = after
       if (seg.out < line) push<Segment>(&mut self.segments, { seg.out, before, false })
       var end = i + 1 < made.len() ? made.at(i + 1).out : @cast<u32>(self.out.len())

@@ -9,7 +9,7 @@ import std.collections.vec { Vec }
 import base.util { push, put }
 import emit.rewrite { Frag, Prec }
 import passes.cx { Cx }
-import passes.pipe { isAllocation }
+import passes.pipe { isAllocation, isDefinition }
 import sema.api { ApiCall, apiOf, callOf, combinator, isApi, isHarmless, unwrap }
 import sema.values { ignoresReceiver, isSteady }
 import syntax.ast { FN_ARROW, FN_ASYNC, FN_DECL, FN_GENERATOR, NONE, NodeId }
@@ -90,7 +90,8 @@ fn isName(cx: &Cx, id: NodeId) -> bool {
 
 /// An arrow function that can be taken apart. In others, `this` and `arguments` would
 /// change their meaning. Taking a pattern apart in a statement of its own changes the
-/// message of the error for a value it does not fit.
+/// message of the error for a value it does not fit, and a function or class that is the
+/// result would get the name of the variable for it.
 fn arrowOf(cx: &Cx, id: NodeId) -> Option<Arrow> {
   var at = unwrap(cx.ast, id)
   if (cx.rw.has(at)) return .None
@@ -104,7 +105,9 @@ fn arrowOf(cx: &Cx, id: NodeId) -> Option<Arrow> {
       if (param == NONE || !isName(cx, param)) return .None
     }
     if (exitsOf(cx, body).hoists) return .None
-    return .Some({ param, simplify(cx, body) })
+    var result = simplify(cx, body)
+    if (isDefinition(cx, result)) return .None
+    return .Some({ param, result })
   }
   return .None
 }
@@ -187,7 +190,7 @@ fn flatMapStep(cx: &Cx, callback: NodeId, takesEffect: bool) -> Option<Step> {
   }
   var body = syncBody(cx, arrow.body)
   if (body == NONE) body = argumentOf(cx, arrow.body, "succeed")
-  if (body == NONE) return .None
+  if (body == NONE || isDefinition(cx, body)) return .None
   return .Some(stepOf(cx, .Map, { arrow.param, body }))
 }
 

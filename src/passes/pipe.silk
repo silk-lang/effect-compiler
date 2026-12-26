@@ -18,7 +18,7 @@ import passes.pipe_shared { Head, How, Part, Shapes, guardOf, isImported, shapeF
 import sema.api {
   Pipe, apiOf, callOf, combinator, isApi, isDecorator, isEffectKind, isGlobalFree, isInstance, kindOf, pipeOf, unwrap
 }
-import sema.members { Combinator, Kind }
+import sema.members { Combinator, Kind, returnsGiven, takesOther }
 import sema.values { ignoresReceiver, isSteady, isUnobservable }
 import syntax.ast { List, MEMBER_STATIC, NONE, NodeId }
 test import std.testing { check, reportStrDiffFailure, testAlloc }
@@ -111,6 +111,11 @@ fn canFollow(cx: &Cx, stage: &Stage, earlier: &Stage) -> bool {
     if (!isMovable(cx, arg) && !(earlier.onlyThrows && isUnobservable(cx.apis, arg))) return false
   }
   return true
+}
+
+/// A function or class written in place. Assigned to a variable, it can take its name.
+pub fn isDefinition(cx: &Cx, id: NodeId) -> bool {
+  return match cx.ast.node(unwrap(cx.ast, id)) { .Func { .. } | .Class { .. } => true, _ => false }
 }
 
 // ---- classifying stages
@@ -244,10 +249,26 @@ fn firstBarrier(cx: &Cx, stages: &[Stage]) -> usize {
   return stages.len
 }
 
-/// A kept stage needs a value with a `pipe` method in front of it.
-fn keepBeforeKept(stages: &mut [Stage]) {
+/// The member of the library that the stage calls or names.
+fn memberOf(cx: &Cx, stage: &Stage) -> Option<&'static Combinator> {
+  if let .Some(call) = callOf(cx.apis, stage.core) { return combinator(cx.apis, &call.api) }
+  if let .Some(api) = apiOf(cx.apis, stage.core) { return combinator(cx.apis, &api) }
+  return .None
+}
+
+/// The value after the stage has the `pipe` of the library and not one of its own.
+fn leavesLibraryPipe(cx: &Cx, stage: &Stage) -> bool {
+  if (!isPipeable(stage.result)) return false
+  return match memberOf(cx, stage) {
+    .Some(c) => !returnsGiven(c),
+    .None => false,
+  }
+}
+
+/// The `pipe` for a kept stage is looked up on the value in front of it.
+fn keepBeforeKept(cx: &Cx, stages: &mut [Stage]) {
   for (var i = stages.len; i-- > 1;) {
-    if (stages[i].form == .Keep && !isPipeable(stages[i - 1].result)) stages[i - 1].form = .Keep
+    if (stages[i].form == .Keep && !leavesLibraryPipe(cx, &stages[i - 1])) stages[i - 1].form = .Keep
   }
 }
 
@@ -255,7 +276,7 @@ fn keepUnproven(cx: &Cx, chain: &mut Chain, isMethod: bool) {
   var barrier = firstBarrier(cx, chain.stages.asSlice())
   var stages = chain.stages.asMutSlice()
   for (var i = barrier; i < stages.len; i++) stages[i].form = .Keep
-  if (isMethod) keepBeforeKept(stages)
+  if (isMethod) keepBeforeKept(cx, stages)
 }
 
 fn count(stages: &[Stage], form: Form) -> usize {
@@ -445,7 +466,7 @@ pub fn plan(cx: &Cx, p: &Pipe) -> Option<Chain> {
 
 /// The stages without those that another pass made part of an earlier one. A step function
 /// that has stored a stage has made its closure.
-fn remaining(cx: &Cx, chain: &Chain) -> Chain {
+fn remaining(cx: &Cx, chain: &Chain, isMethod: bool) -> Chain {
   var left = Chain { .source = chain.source, .stages = Vec<Stage>.new(cx.alloc) }
   for (var i = 0usize; i < chain.stages.len(); i++) {
     var stage = *chain.stages.at(i)
@@ -453,6 +474,7 @@ fn remaining(cx: &Cx, chain: &Chain) -> Chain {
     if (cx.rw.has(stage.node)) stage.form = .Keep
     push<Stage>(&mut left.stages, stage)
   }
+  if (isMethod) keepBeforeKept(cx, left.stages.asMutSlice())
   return left
 }
 
@@ -540,6 +562,8 @@ fn addShared(cx: &Cx, s: &mut Shared, node: NodeId, value: Kind) -> Kind {
 /// The guard for a value that nothing is known of, going by the first stage that says what
 /// its author took it for. False if there is none.
 fn findGuard(cx: &Cx, p: &Pipe, head: &mut Head) -> bool {
+  // It is none of the library's values, and the variable for the value would name it.
+  if (isDefinition(cx, p.source)) return false
   for (var i = 0usize; i < p.stages.len(); i++) {
     var core = unwrap(cx.ast, *p.stages.at(i))
     var isCall = match cx.ast.node(core) { .Call { .. } => true, _ => false }
@@ -552,7 +576,10 @@ fn findGuard(cx: &Cx, p: &Pipe, head: &mut Head) -> bool {
     if (Type.isVariant(&head.guard, .None)) return false
     if let .Member { object, .. } = cx.ast.node(callee) { head.module = object }
     if (head.module == NONE || !isImported(cx, head.module)) return false
-    if let .Some(c) = combinator(cx.apis, &api) { head.needsTest = i == 0 && isCall && c.test == .Self && c.mod == api.mod }
+    if let .Some(c) = combinator(cx.apis, &api) {
+      if (takesOther(c)) return false
+      head.needsTest = i == 0 && isCall && c.test == .Self && c.mod == api.mod
+    }
     return isGlobalFree(cx.apis, "Reflect", cx.ast.root)
   }
   return false
@@ -571,7 +598,7 @@ fn planShared(cx: &Cx, p: &Pipe) -> Option<Shared> {
     if let .Some(guard) = s.head.guard { if (s.head.needsTest) kind = guard.kind }
   }
   for (var i = 0usize; i < p.stages.len(); i++) kind = addShared(cx, &mut s, *p.stages.at(i), kind)
-  if (p.style == .Method) keepBeforeKept(s.stages.asMutSlice())
+  if (p.style == .Method) keepBeforeKept(cx, s.stages.asMutSlice())
   for (var i = 0usize; i < s.parts.len(); i++) {
     if (s.stages.at(i).form == .Keep) s.parts.asMutSlice()[i].how = .Keep
     if (s.parts.at(i).how == .Call) s.calls++
@@ -664,7 +691,7 @@ fn nestPipe(cx: &mut Cx, shapes: &mut Shapes, id: NodeId, p: Pipe) {
     },
   }
   if (sharePipe(cx, shapes, id, &p, &whole)) return
-  var chain = remaining(cx, &whole)
+  var chain = remaining(cx, &whole, p.style == .Method)
   var left = chain.stages.len()
   if (left == 0) {
     var source = cx.frag()
@@ -932,6 +959,11 @@ test "stages are applied directly unless the order of evaluation would show" {
     { "() => u.pipe(late, Effect.map(f))" },
     { "() => u.pipe(Effect.asVoid)" },
     { "() => u.pipe(Schema.annotate(f))" },
+    // The value is an option, and one written in place would get the name of a variable.
+    { "() => u.pipe(Effect.fromOption, Effect.map(f))" },
+    { "() => (class {}).pipe(Effect.map(f))" },
+    // `f` may return an option with a `pipe` of its own.
+    { "() => u.pipe(Option.flatMap(f), late)" },
     {
       "() => u.pipe(Effect.scoped, Effect.exit, late)", "() => pipe$2(self$1 = u, self$1.pipe, late)"
     },

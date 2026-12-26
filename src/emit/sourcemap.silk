@@ -8,7 +8,7 @@ import std.collections.vec { Vec }
 import std.mem.allocator { AllocRef }
 import std.schema.json { JsonBufWriter, bufWriteEscapedStr }
 import base.util { oom, push, put }
-import emit.printer { Segment }
+import emit.printer { NOWHERE, Segment }
 import syntax.ident { isWordByte }
 test import std.testing { expectEqual, expectTrue, testAlloc }
 test import std.text { endsWith }
@@ -196,6 +196,14 @@ impl<'a> Mapper<'a> {
     }
   }
 
+  /// Ends the mapping before the text, on each of its lines.
+  fn unmapped(self: &mut Self, start: usize, end: usize) {
+    for (var i = start; i < end; i++) {
+      if (i == start || self.fresh) self.open()
+      self.advance(i)
+    }
+  }
+
   /// Starts a mapping on every line, and around names that have an original.
   fn generated(self: &mut Self, start: usize, end: usize, src: u32) {
     var pending = true
@@ -217,6 +225,8 @@ impl<'a> Mapper<'a> {
       var end = k + 1 < segments.len ? @cast<usize>(segments[k + 1].out) : self.code.len
       if (seg.copied) {
         self.copied(start, end, @cast<usize>(seg.src))
+      } else if (seg.src == NOWHERE) {
+        self.unmapped(start, end)
       } else {
         self.generated(start, end, seg.src)
       }
@@ -316,14 +326,14 @@ test "emit.sourcemap maps tokens of copies, starts and named functions of genera
   var a = testAlloc()
   // The outer parentheses belong to no piece, as when the printer adds them.
   var source: str = "\u00e9 = ab\nc"
-  var code: str = "(\u00e9 = ab)\n$fx(ab$1)\n(c)"
-  var segments: [3]Segment = { { 1, 0, true }, { 10, 8, false }, { 21, 8, true } }
+  var code: str = "(\u00e9 = ab)\n$fx(ab$1)\n(c)\n$fx()"
+  var segments: [4]Segment = { { 1, 0, true }, { 10, 8, false }, { 21, 8, true }, { 24, NOWHERE, false } }
   var step = ByteBuf.new(a)
   put(&mut step, "ab$1")
   var steps = Vec<ByteBuf>.new(a)
   push<ByteBuf>(&mut steps, step)
   var json = ByteBuf.new(a)
   write(a, &mut json, "o.js", "s.js", source, code, segments[..], steps.asSlice(), false)
-  var expected: str = "\"names\":[\"ab\"],\"mappings\":\"CAAA,EAAE,EAAE,E;AACJ,IAAAA,IAAA;AAAA,CAAA,C\"}\n"
+  var expected: str = "\"names\":[\"ab\"],\"mappings\":\"CAAA,EAAE,EAAE,E;AACJ,IAAAA,IAAA;AAAA,CAAA,C;A\"}\n"
   expectTrue(endsWith(json.asStr(), expected))
 }

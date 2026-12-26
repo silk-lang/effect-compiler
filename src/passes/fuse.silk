@@ -68,6 +68,8 @@ test "stages share a function when no interrupt can fall between them" {
     {
       "load().pipe(Effect.map(f), Effect.map((n) => u(n)))", "Effect.map(Effect.map(load(), f), (n) => u(n))"
     },
+    // The function has no name, and a variable would give it one.
+    { "Effect.map(Effect.map(u, () => () => 1), (n) => n.a)" },
     // `u.f` is read once, when the pipeline is built, and may be no function.
     { "Effect.map(Effect.map(u, (n) => n.a), u.f)" },
     // Statements that would leave the new function, or declare names for all of it.

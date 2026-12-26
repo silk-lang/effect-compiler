@@ -99,13 +99,15 @@ These may differ:
   matcher or `Option` pipeline, since Bun turns the last call of a function into a jump
 - how long memory is held: a parameter that a generator reassigns keeps its first value for as long as the effect is
   referenced, and if an argument of a pipeline throws, its value is kept until the file runs another one
+- a `pipe` that other code puts on the prototype of the library's values, for example to trace calls. It is not called, or
+  only with some of the stages. One on a single value is called as before
 - how often a proxy around an effect is asked for the key that marks effects, when it is the value of a pipeline
 - how often `_tag`, or the field given to `Match.discriminator`, is read when a stage names several tags. This shows
   only if it is a getter with side effects
 - `this` in a function that stays in a `pipe`: the array of the remaining stages, which can be shorter
 - how often a custom `Scheduler.shouldYield` or `Tracer.context` hook is called
 - code whose property getters interrupt the fiber that evaluates them
-- when a call of the library throws that is given values its types forbid
+- when a call of the library throws that is given values its types forbid, and in a pipeline also whether it does
 
 With `--relaxed-scheduling`, stages such as `Effect.map`, `Effect.tap` with an `Effect.sync`, and `Effect.as` that
 follow each other become one function, `Effect.all` of up to four effects in a literal runs without a loop, and
@@ -176,8 +178,10 @@ Where little or nothing is gained:
 - Pipelines on a value that turns out not to be the library's. The check makes them up to 0.1 µs slower.
 - Start-up. Loading a program and running it once took the same time before and after, bundled or not.
 
-No case was found that is reliably slower, among the workloads above and 63 small shapes of code timed on both engines.
-Effects that differ by less than about 15% would have gone unnoticed.
+One case was found that is reliably slower, among the workloads above and 63 small shapes of code timed on both engines:
+building a pipeline of a single stage such as `Effect.catchTag("A", f)`, on Node.js, minified, at a place that sees eight
+kinds of effects. It took about 85 ns instead of 67, and with one kind of effect 60 instead of 70. Including a run of the
+effect no difference was measured. Effects that differ by less than about 15% would have gone unnoticed.
 
 | Heap per effect that is kept, in bytes | Node.js before | after | Bun before | after |
 | --- | --: | --: | --: | --: |

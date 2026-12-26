@@ -1368,6 +1368,34 @@ pub fn findCombinator(mod: Mod, name: str) -> Option<&'static Combinator> {
   return .None
 }
 
+fn oneOf(name: str, names: []const str) -> bool {
+  for (var i = 0usize; i < names.len; i++) {
+    if (names[i] == name) return true
+  }
+  return false
+}
+
+/// The function can return the value it is applied to, or one that a callback or another argument
+/// gave it. That has the kind `result`, but maybe a `pipe` of its own. Found by calling all members
+/// that return values with a `pipe`.
+pub fn returnsGiven(c: &Combinator) -> bool {
+  if (c.mod == .Option || c.mod == .Result) return true
+  return c.mod == .Effect && oneOf(c.name, {
+    "catchEager", "flatMapEager", "mapEager", "mapErrorEager", "matchCauseEffectEager", "provide", "provideContext", "satisfiesErrorType", "satisfiesServicesType", "satisfiesSuccessType"
+  }) || c.mod == .Stream && oneOf(c.name, { "drop", "dropRight" })
+}
+
+/// In a pipeline the function gets something else than a value of its own module, by its declaration,
+/// as `Stream.unwrap` gets an effect.
+pub fn takesOther(c: &Combinator) -> bool {
+  if (c.test == .Iterable || c.test == .Callback || c.test == .Option) return true
+  if (c.name.len > 4 && (c.name[..4] == "from" || c.name[..4] == "lift")) return true
+  if (c.mod == .Option && (c.name == "getFailure" || c.name == "getSuccess")) return true
+  return oneOf(c.name, {
+    "all", "composeK", "die", "fail", "failCause", "firstSomeOf", "firstSuccessOf", "isEffect", "isOption", "isResult", "isStream", "make", "mergeAll", "raceAll", "raceAllFirst", "reduceCompact", "request", "service", "serviceOption", "sleep", "some", "succeed", "succeedSome", "tick", "transposeMapOption", "transposeOption", "unwrap"
+  })
+}
+
 pub fn constantKind(mod: Mod, name: str) -> Kind {
   for (var i = 0usize; i < CONSTANTS.len; i++) {
     if (CONSTANTS[i].mod == mod && CONSTANTS[i].name == name) return CONSTANTS[i].kind
