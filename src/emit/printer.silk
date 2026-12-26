@@ -25,7 +25,7 @@ pub struct Segment {
   pub copied: bool,
 }
 
-/// The import of the runtime helper: written directly after node `after`.
+/// The import of a module of `runtime.helper`: written directly after node `after`.
 pub struct HelperImport<'a> {
   pub after: NodeId,
   pub specifier: str<'a>,
@@ -39,6 +39,8 @@ pub owned struct Printer<'a> {
   parents: &'a Vec<NodeId>,
   helper: HelperImport<'a>,
   dirty: Vec<bool>,
+  /// The import of what makes error classes without stack traces.
+  pub untraced: HelperImport<'a>,
   /// A line to start the code with, after a hashbang.
   pub directive: str<'static>,
   pub out: ByteBuf,
@@ -144,7 +146,7 @@ fn isBlank(c: u8) -> bool {
   return c == ' ' || c == '\t'
 }
 
-fn endsLine(c: u8) -> bool {
+pub fn endsLine(c: u8) -> bool {
   return c == '\n' || c == '\r'
 }
 
@@ -186,6 +188,7 @@ impl<'a> Printer<'a> {
       .rw = rw,
       .parents = parents,
       .helper = helper,
+      .untraced = { NONE, "" },
       .dirty = dirty,
       .directive = "",
       .out = ByteBuf.new(a),
@@ -330,7 +333,7 @@ impl<'a> Printer<'a> {
         changed = self.rw.has(kid)
       }
       at = s.end
-      if (id == self.ast.root && self.rw.needsHelper && kid == self.helper.after) self.importHelper(at)
+      if (id == self.ast.root) self.importHelpers(kid, at)
       if (self.rw.has(kid) && self.out.len() == before) at = self.closeGap(at)
     }
     if (id == self.ast.root) self.footer(at, span.end)
@@ -390,17 +393,27 @@ impl<'a> Printer<'a> {
     return at
   }
 
-  /// `next` is the offset of the source printed after the import.
-  fn importHelper(self: &mut Self, next: u32) {
-    put(&mut self.out, "\nimport * as ")
-    put(&mut self.out, self.rw.helperName.asStr())
-    put(&mut self.out, " from \"")
-    put(&mut self.out, self.helper.specifier)
-    put(&mut self.out, "\"")
-    if (self.rw.prologue.len() > 0) {
-      put(&mut self.out, "\n")
-      put(&mut self.out, self.rw.prologue.asStr())
+  /// Writes an import on a line of its own. `before` and `after` stand around the local name.
+  fn importLine(self: &mut Self, before: str, name: str, after: str, specifier: str) {
+    var parts: [6]str = { "\nimport ", before, name, after, specifier, "\"" }
+    for (var i = 0usize; i < 6; i++) put(&mut self.out, parts[i])
+  }
+
+  /// Writes the imports that belong after the statement `id`. `next` is the offset of the source printed
+  /// after them.
+  fn importHelpers(self: &mut Self, id: NodeId, next: u32) {
+    var rw = self.rw
+    var needsHelper = rw.needsHelper && id == self.helper.after
+    var needsUntraced = !rw.untracedName.isEmpty() && id == self.untraced.after
+    if (!needsHelper && !needsUntraced) return
+    if (needsHelper) {
+      self.importLine("* as ", rw.helperName.asStr(), " from \"", self.helper.specifier)
+      if (!rw.prologue.isEmpty()) {
+        put(&mut self.out, "\n")
+        put(&mut self.out, rw.prologue.asStr())
+      }
     }
+    if (needsUntraced) self.importLine("{ untraced as ", rw.untracedName.asStr(), " } from \"", self.untraced.specifier)
     if (next < self.src.len && !endsLine(self.src[next])) put(&mut self.out, "\n")
   }
 

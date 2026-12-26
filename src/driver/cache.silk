@@ -15,6 +15,7 @@ pub owned struct Artifact {
   pub map: ByteBuf, // empty without source maps
   pub notes: ByteBuf, // records of `driver.report`, empty unless asked for
   pub needsHelper: bool,
+  pub needsUntraced: bool,
   pub optimized: bool,
   pub usesEffect: bool,
 }
@@ -26,6 +27,7 @@ impl Artifact {
       .map = ByteBuf.new(a),
       .notes = ByteBuf.new(a),
       .needsHelper = false,
+      .needsUntraced = false,
       .optimized = false,
       .usesEffect = false,
     }
@@ -65,7 +67,7 @@ pub fn compilerIdentity(a: AllocRef) -> Option<Hash128> {
 }
 
 fn flagsOf(x: &Artifact) -> u64 {
-  return (x.needsHelper ? 1u64 : 0u64) | (x.optimized ? 2u64 : 0u64) | (x.usesEffect ? 4u64 : 0u64)
+  return (x.needsHelper ? 1u64 : 0u64) | (x.optimized ? 2u64 : 0u64) | (x.usesEffect ? 4u64 : 0u64) | (x.needsUntraced ? 8u64 : 0u64)
 }
 
 /// Covers everything `decode` returns.
@@ -110,6 +112,7 @@ fn decode(entry: str, slot: Slot, x: &mut Artifact) -> bool {
   x.needsHelper = (flags & 1) != 0
   x.optimized = (flags & 2) != 0
   x.usesEffect = (flags & 4) != 0
+  x.needsUntraced = (flags & 8) != 0
   return true
 }
 
@@ -157,13 +160,13 @@ test "driver.cache returns an entry only for its key and only undamaged" {
   var x = Artifact.new(a)
   put(&mut x.code, "code")
   put(&mut x.notes, "notes")
-  x.needsHelper = true
+  x.needsUntraced = true
   cache.store(a, slot, &x)
   match cache.load(a, slot) {
     .Some(y) => {
       expectStrEqual(y.code.asStr(), "code")
       expectStrEqual(y.notes.asStr(), "notes")
-      expectTrue(y.needsHelper && !y.optimized && y.map.isEmpty())
+      expectTrue(y.needsUntraced && !y.needsHelper && !y.optimized && y.map.isEmpty())
     },
     .None => { expectTrue(false) },
   }

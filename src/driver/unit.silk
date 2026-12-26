@@ -19,7 +19,6 @@ import emit.sourcemap
 import emit.sourcemap { Positions }
 import opt_out
 import passes.cx { NoteKind }
-import runtime.helper
 import specifiers
 import syntax.parser { Lang, ParseError }
 
@@ -47,6 +46,7 @@ pub owned struct Outcome {
   pub optimized: bool,
   pub cached: bool,
   pub needsHelper: bool,
+  pub needsUntraced: bool,
   pub usesEffect: bool,
   pub notes: ByteBuf,
   /// `path:line:column: text` of an error, or of a warning when not failed.
@@ -63,8 +63,8 @@ pub fn putShown(out: &mut ByteBuf, p: &Project, rel: str) {
   put(out, rel)
 }
 
-/// How a module at `rel` imports the helper in `home`, a directory it is in.
-fn putHelperSpecifier(out: &mut ByteBuf, rel: str, home: str) {
+/// The way from a module at `rel` to `home`, a directory it is in.
+fn putHelperDir(out: &mut ByteBuf, rel: str, home: str) {
   var depth = 0usize
   for (var i = home.len == 0 ? 0usize : home.len + 1; i < rel.len; i++) {
     if (rel[i] != '/') continue
@@ -72,7 +72,6 @@ fn putHelperSpecifier(out: &mut ByteBuf, rel: str, home: str) {
     depth++
   }
   if (depth == 0) put(out, "./")
-  put(out, helper.FILE_NAME)
 }
 
 /// Where the cache keeps this file and what the entry must match.
@@ -81,6 +80,7 @@ fn slotOf(p: &Project, folder: &Folder, rel: str, source: str, mapSource: str) -
   name.writeLenPrefixed(p.root.asBytes())
   name.writeLenPrefixed(rel)
   name.writeByte(folder.opts.relaxedScheduling ? 1 : 0)
+  name.writeByte(folder.opts.untracedErrors ? 1 : 0)
   name.writeByte(folder.opts.verbatimImports ? 1 : 0)
   name.writeByte(p.sourceMap ? 1 : 0)
   name.writeByte(p.explain ? 1 : 0)
@@ -97,13 +97,14 @@ fn slotOf(p: &Project, folder: &Folder, rel: str, source: str, mapSource: str) -
 }
 
 fn compileText(a: AllocRef, p: &Project, folder: &Folder, rel: str, lang: Lang, source: str, mapSource: str) -> Result<Artifact, ParseError> {
-  var specifier = ByteBuf.new(a)
-  putHelperSpecifier(&mut specifier, rel, folder.home.asStr())
+  var helperDir = ByteBuf.new(a)
+  putHelperDir(&mut helperDir, rel, folder.home.asStr())
   var opts = folder.opts
   opts.commonJs = path.extension(rel) == "cts"
-  var made = try compileSource(a, { source, lang, opts, specifier.asStr() })
+  var made = try compileSource(a, { source, lang, opts, helperDir.asStr() })
   var x = Artifact.new(a)
   x.needsHelper = made.needsHelper
+  x.needsUntraced = made.needsUntraced
   x.usesEffect = made.usesEffect
   for (var i = 0usize; i < made.notes.len(); i++) {
     if (made.notes.at(i).kind == NoteKind.Optimized) x.optimized = true
@@ -225,6 +226,7 @@ pub fn compileFile(a: AllocRef, keep: AllocRef, p: &Project, index: usize) -> Ou
     .optimized = false,
     .cached = false,
     .needsHelper = false,
+    .needsUntraced = false,
     .usesEffect = false,
     .notes = ByteBuf.new(keep),
     .message = ByteBuf.new(keep),
@@ -242,6 +244,7 @@ pub fn compileFile(a: AllocRef, keep: AllocRef, p: &Project, index: usize) -> Ou
     .Ok(x) => {
       o.optimized = x.optimized
       o.needsHelper = x.needsHelper
+      o.needsUntraced = x.needsUntraced
       o.usesEffect = x.usesEffect
       put(&mut o.notes, x.notes.asStr())
       putOptOutWarning(a, &mut o.message, p, rel, text)

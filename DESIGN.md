@@ -16,8 +16,8 @@ source -> syntax.parser -> sema.scope -> sema.api -> passes.* -> emit.printer ->
 | `syntax` | `lexer`, `trivia`, `ident`, `ast`, `parser` | Lossless, immutable tree. Erasable TypeScript is one `Erase` leaf |
 | `sema` | `scope`, `members`, `api`, `values` | Name resolution, captures, facts about effect's API, what an expression can do or be |
 | `emit` | `rewrite`, `printer`, `sourcemap` | Fragments and where they go. Copies source verbatim, applying them |
-| `passes` | `cx`, `gen/*`, `inline`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `pipe_shared`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
-| `runtime` | `helper` | Text of the `$fx` JavaScript module, generated from Silk |
+| `passes` | `cx`, `gen/*`, `inline`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `pipe_shared`, `untraced`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
+| `runtime` | `helper` | Text of the JavaScript modules that output imports: `$fx`, and `untraced` for error classes |
 | | `specifiers`, `opt_out`, `compile` | File names and import paths, the opt-out comment, one file from source to output |
 | `driver` | `paths`, `failure`, `discover`, `output`, `cache`, `project`, `report`, `unit`, `pool`, `session` | Files, threads, caching. `project` decides version, options and place of the helper for each directory |
 | | `main`, `e2e` | Command line, end-to-end tests |
@@ -127,6 +127,37 @@ An operand not proven to be an effect goes through `$fx.y(x)`, which handles eve
 - The import of the helper follows the first import of `effect` or `effect/Effect` that is left after types are erased.
   Anywhere earlier it could load effect before a polyfill.
 - Frame classes are called `Object`, because V8 then prints `at loadUser` and not `at Frame.loadUser`.
+
+## Errors without stack traces
+
+With `--untraced-errors`, `passes.untraced` puts `untraced(...)` around every call that makes an error class, and
+around `Data.Error` behind `extends`. It changes the call and not the class, so classes in other files, mixins and
+`.extend` need no rule of their own.
+
+`super()` looks up the constructor to call as the prototype of the running one. Every error class of the library
+is a new class whose prototype is `Data.Error`, and the helper replaces that by `UntracedError`, a copy of its
+constructor that sets `Error.stackTraceLimit` to 0 around the native constructor. The obvious alternative,
+a subclass around `super()`, costs the same but adds a prototype level to all instances and runs schema checks,
+defaults and getters with the limit at 0, so what they throw would have no trace.
+
+- **E1** nothing but the native constructor runs while the limit is 0. The message is converted to a string before. So no
+  other error loses its trace, and neither nested nor asynchronous code can see the 0.
+- **E2** as in effect, a limit that is frozen, or becomes so later, is left alone. So is one that is missing or no number.
+- **E3** `Data.Error` itself is shared with the library and never changed. A class that extends it directly extends
+  `UntracedError`, whose own prototype object is the one additional level. Anywhere but behind `extends` the name
+  stays, since code could compare it.
+- **E4** the copy is compared with `Data.Error` once, when the first class is made. If they differ, `Data.Error` is used.
+- **E5** `UntracedError` calls `Reflect.construct` and returns the result. With `super()` to the native constructor
+  creating an error took 1.6 times as long on node, and with a plain function instead of a class 4 times.
+- **E6** without frames Bun gives an error no `stack` at all. The helper then defines an accessor that makes the first
+  line when it is read, as node does.
+- **E7** `untraced` is a module of its own and not part of `$fx`. Files that only make error classes often import nothing
+  but `effect/Data`. With `$fx` they would load `effect/Effect`, possibly before a polyfill that another module imports
+  later, and put it into bundles. The module imports only `effect/Data`, has no statement to run and is imported after
+  all other imports of the file, one of which has loaded `effect/Data` by then.
+- **E8** bundlers drop at least the unused classes that they dropped before. The call around the name `Data.Error`, which
+  was no call, is marked `/* @__PURE__ */`. Around a call that the source marks, the comment then covers only
+  `untraced`, so it is repeated for the inner call.
 
 ## Schemas
 

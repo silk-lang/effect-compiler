@@ -1,4 +1,7 @@
-//! The JavaScript runtime module compiled code imports as `$fx`.
+//! The JavaScript modules that compiled code imports: the runtime helper as `$fx`, and with
+//! `--untraced-errors` a small one for error classes.
+//!
+//! The runtime helper
 //!
 //! Exports, with `step` a function called as `step(value, fiber)` on its frame:
 //!
@@ -48,11 +51,22 @@
 //!
 //! With a scheduler whose `shouldYield` is not effect's own, every operation goes through the run
 //! loop, so the scheduler is asked exactly as often as before.
+//!
+//! The module for error classes
+//!
+//! It exports `untraced(Base)`: `Data.Error`, or a class that a call of `Data.TaggedError`, `Schema.Error`
+//! or `Schema.TaggedError` just made, whose instances record no stack frames. It relies on what the
+//! constructor of `Data.Error` does. It is a module of its own because a file that only makes error
+//! classes must not load `effect/Effect`, and it has no statement to run, so bundlers can drop it.
 import std.collections.bytes { ByteBuf }
 import base.util { put }
 
-/// Written once per output directory under this name.
-pub const FILE_NAME: str = "_effect-runtime.mjs"
+/// Each is written once per output directory, if a file there needs it.
+pub enum Module : u8 { Runtime, Untraced }
+
+pub fn fileName(module: Module) -> str<'static> {
+  return module == .Runtime ? "_effect-runtime.mjs" : "_effect-untraced.mjs"
+}
 
 const HEADER: str =
 "// Runs the code that effect-compiler generates from Effect.gen, Effect.fnUntraced and Effect.fn.\n"
@@ -596,8 +610,89 @@ const LOOPS: str =
 "\n"
 "if (Call4 === undefined) load()\n"
 
+const UNTRACED: str =
+"// Error classes that record no stack trace, for effect-compiler --untraced-errors.\n"
+"import * as Data from 'effect/Data'\n"
+"\n"
+"// Every error class that effect makes extends Data.Error, and `super()` finds the constructor to call through\n"
+"// the prototype of the class. Here it finds a copy of the constructor of Data.Error that does the same without\n"
+"// recording frames. The prototypes of instances stay as they are, and classes that extend `Base`, in any module,\n"
+"// come through here too.\n"
+"var UntracedError\n"
+"export function untraced(Base) {\n"
+"  if (UntracedError === undefined) loadUntraced()\n"
+"  if (Base === Data.Error) return UntracedError\n"
+"  if (Object.getPrototypeOf(Base) === Data.Error) Object.setPrototypeOf(Base, UntracedError)\n"
+"  return Base\n"
+"}\n"
+"\n"
+"function loadUntraced() {\n"
+"  const plainArgs = Symbol.for('effect/Data/Error/plainArgs')\n"
+"  const NativeError = Object.getPrototypeOf(Object.getPrototypeOf(Data.Error))\n"
+"\n"
+"  // The property can be missing, frozen, or frozen later. Then traces are recorded as always.\n"
+"  const property = Object.getOwnPropertyDescriptor(Error, 'stackTraceLimit')\n"
+"  let canSetLimit = property !== undefined && (property.writable === true || property.set !== undefined)\n"
+"\n"
+"  // No other code runs while the limit is 0, so nothing else can lose its trace.\n"
+"  const construct = (message, options, target) => {\n"
+"    const limit = Error.stackTraceLimit\n"
+"    if (!canSetLimit || typeof limit !== 'number' || !(limit > 0)) return Reflect.construct(NativeError, [message, options], target)\n"
+"    try {\n"
+"      Error.stackTraceLimit = 0\n"
+"    } catch {\n"
+"      canSetLimit = false\n"
+"      return construct(message, options, target)\n"
+"    }\n"
+"    try {\n"
+"      const self = Reflect.construct(NativeError, [message, options], target)\n"
+"      return lacksStack ? Object.defineProperty(self, 'stack', firstLine) : self\n"
+"    } finally {\n"
+"      Error.stackTraceLimit = limit\n"
+"    }\n"
+"  }\n"
+"\n"
+"  // Without frames Bun leaves out `stack`. This is what node has then: the first line, made when it is read.\n"
+"  const firstLine = {\n"
+"    get() { return Error.prototype.toString.call(this) },\n"
+"    set(value) { Object.defineProperty(this, 'stack', { value, writable: true, enumerable: false, configurable: true }) },\n"
+"    enumerable: false,\n"
+"    configurable: true\n"
+"  }\n"
+"  let lacksStack = false\n"
+"  lacksStack = !Object.hasOwn(construct(undefined, undefined, NativeError), 'stack')\n"
+"\n"
+"  const Copy = class Base extends Data.Error {\n"
+"    constructor(args) {\n"
+"      // A key that Object.assign does not copy. Rare enough to leave to effect.\n"
+"      if (args && Object.hasOwn(args, '__proto__')) return Reflect.construct(Data.Error, [args], new.target)\n"
+"      const message = args?.message\n"
+"      const options = args?.cause ? { cause: args.cause } : undefined\n"
+"      const self = construct(message === undefined ? undefined : `${message}`, options, new.target)\n"
+"      if (args) {\n"
+"        Object.assign(self, args)\n"
+"        Object.defineProperty(self, plainArgs, { value: args, enumerable: false })\n"
+"      }\n"
+"      return self\n"
+"    }\n"
+"  }\n"
+"  delete Copy.prototype.constructor\n"
+"\n"
+"  // If Data.Error does something else than the copy, it is used itself.\n"
+"  const isSame = () => {\n"
+"    const args = { message: 'm', cause: 1, a: 2 }, theirs = new Data.Error(args), copy = new Copy(args)\n"
+"    return Object.keys(theirs).join() === Object.keys(copy).join() && Object.getOwnPropertySymbols(theirs).length === 1 &&\n"
+"      theirs[plainArgs] === args && theirs.message === 'm' && theirs.cause === 1 && theirs instanceof NativeError\n"
+"  }\n"
+"  UntracedError = isSame() ? Copy : Data.Error\n"
+"}\n"
+
 /// Appends the text of the module.
-pub fn source(out: &mut ByteBuf) {
+pub fn source(out: &mut ByteBuf, module: Module) {
+  if (module == .Untraced) {
+    put(out, UNTRACED)
+    return
+  }
   put(out, HEADER)
   put(out, EXPORTS)
   put(out, PROBES)
@@ -607,7 +702,7 @@ pub fn source(out: &mut ByteBuf) {
   put(out, LOOPS)
 }
 
-/// Whether the helper was verified against this version of effect. Exact, because it depends on
+/// Whether both modules were verified against this version of effect. Exact, because they depend on
 /// private members and on operation counts, which any release may change.
 pub fn supports(version: str) -> bool {
   return version == "4.2.2"

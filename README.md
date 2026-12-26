@@ -38,8 +38,9 @@ specifiers in TypeScript files are renamed when they run.
 
 Output that needs it imports `_effect-runtime.mjs`. It is written at the top of the output directory, or, for a
 package below the source directory that has its own `effect` in `node_modules`, at the top of that package's output.
-Packages that share one copy of effect share one helper, and their files refer to each other, so ship the output
-directory as a whole. Compile a package on its own to publish it.
+With `--untraced-errors`, files that make error classes import a second small module, `_effect-untraced.mjs`, from the
+same place. Packages that share one copy of effect share one helper, and their files refer to each other, so ship the
+output directory as a whole. Compile a package on its own to publish it.
 
 | Option | |
 | --- | --- |
@@ -48,6 +49,7 @@ directory as a whole. Compile a package on its own to publish it.
 | `--copy` | Also copy files that are not compiled |
 | `--copy-unparsed` | Copy JavaScript files with syntax errors instead of failing. TypeScript always fails |
 | `--relaxed-scheduling` | Also combine operations, which moves the points where long-running fibers yield to each other |
+| `--untraced-errors` | Create typed errors without stack traces, see [below](#errors-without-stack-traces) |
 | `--explain` | Print each rewrite, each rejected one with the reason, and totals |
 | `-c`, `--check` | Compile without writing anything |
 | `-j`, `--jobs N` | Worker threads, one per core by default |
@@ -116,6 +118,49 @@ fewer operations it does so at another point of the program. Fibers that never r
 as before. Besides that, two more things can be told apart. `Effect.exit(Effect.as(x, value))` may give a new
 `Exit` object with the same value for each run. And a fiber is not interrupted between callbacks that became one, so if
 one of them interrupts its own fiber through a property getter, the next still runs.
+
+### Errors without stack traces
+
+Most of the time spent on `new NotAllowed({ id })` goes into recording a stack trace. With `--untraced-errors`, which is
+off by default and named after `Effect.fnUntraced`, errors of these classes record none:
+
+- classes made with `Data.TaggedError`, `Schema.TaggedError` or `Schema.Error` in the compiled files, and classes there
+  with `extends Data.Error`
+- classes that extend one of those in any file, with `extends` or `.extend`
+
+What you lose is the place where such an error was created. `error.stack` holds only the first line, the name and
+message, and so do logs, `Cause.pretty`, error reporters and the output for an uncaught error. The span and
+`Effect.fn` frames that effect adds to a cause stay. If you debug typed errors by their traces, leave the option off.
+
+Everything else keeps its trace: defects, plain `Error`s, the library's own errors, and whatever is thrown while a typed
+error is created, such as the rejection of invalid fields. Getters, checks and defaults run with the usual
+`Error.stackTraceLimit`. Two details differ besides `stack`:
+
+- a class that extends `Data.Error` directly has one more, empty object in the prototype chain of its instances
+- on Bun the first line starts with the name of the error, where Bun writes `Error`, and `line`, `column` and
+  `sourceURL` are missing
+
+Files that make such classes import `_effect-untraced.mjs`, which is 3.5 kB, or 1.5 kB minified. It loads nothing but
+`effect/Data`, which these files load anyway, so no module runs earlier than before. Bundlers still drop the unused
+classes they dropped before, for example those with `/*#__PURE__*/` before the base.
+
+The option was only verified with effect 4.2.2 and does nothing for 4.0.0 to 4.2.1. An error keeps its trace if its
+class comes from a package, a `.cts` file or a file with `@effect-compiler off` or gets `Data.Error` in another way,
+as in `mixin(Data.Error)`, if its argument has an own property `__proto__`, or if `Error.stackTraceLimit` cannot be
+changed.
+
+CPU time against the same compiled code without the option, as the median of 7 runs in alternation on a busy machine:
+
+| | Node.js | Bun |
+| --- | --- | --- |
+| Create an error of `Data.TaggedError` | 7.2x faster | 1.3x |
+| Create an error of `Schema.TaggedError` | 7.9x | 1.3x |
+| Create one, fail with it and catch it by its tag | 6.2x | within the noise |
+| Small shop, about 6 typed errors per run | 1.3x, from 0.9x to 2.0x | within the noise |
+
+Three other programs with at most 3 typed errors per run showed no difference beyond the noise. The short traces that
+`Effect.fn` and `Effect.withSpan` record for their spans are not affected. In one of these programs they were 400 of
+460 traces.
 
 ## Limits
 

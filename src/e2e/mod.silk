@@ -19,6 +19,7 @@ import driver.output
 import driver.paths { copyOf, join, relative }
 import driver.project
 import runtime.helper
+import runtime.helper { Module }
 import specifiers
 
 /// Below `tests`, so that compiled programs find its node_modules.
@@ -35,6 +36,7 @@ struct Suite {
   /// Where the sources are, with a slash at the end.
   fixtures: str<'static>,
   relaxedScheduling: bool,
+  untracedErrors: bool,
   isolated: bool,
   /// Give the helper a wrong name for a private member of effect, which makes
   /// it use the form that needs none.
@@ -45,7 +47,10 @@ const SUITES: []const Suite = {
   { .name = "exact/", .fixtures = "fixtures/" },
   { .name = "fallback/", .fixtures = "fixtures/", .unknownEffect = true },
   { .name = "relaxed/", .fixtures = "fixtures/relaxed/", .relaxedScheduling = true },
-  { .name = "isolated/", .fixtures = "fixtures/isolated/", .isolated = true },
+  { .name = "untraced/", .fixtures = "fixtures/untraced/", .untracedErrors = true },
+  {
+    .name = "isolated/", .fixtures = "fixtures/isolated/", .untracedErrors = true, .isolated = true
+  },
 }
 
 /// One node process.
@@ -119,11 +124,11 @@ fn write(b: &Bench, file: str, text: str) {
   _ = expectOk(output.write(b.a, b.tests.asStr(), file, text, 0))
 }
 
-fn writeHelper(b: &Bench, suite: &Suite) {
+fn writeHelper(b: &Bench, suite: &Suite, module: Module) {
   var text = ByteBuf.new(b.a)
-  helper.source(&mut text)
-  var file = concat(b.a, [_]str { COMPILED, suite.name, helper.FILE_NAME }[..])
-  if (!suite.unknownEffect) {
+  helper.source(&mut text, module)
+  var file = concat(b.a, [_]str { COMPILED, suite.name, helper.fileName(module) }[..])
+  if (module == .Untraced || !suite.unknownEffect) {
     write(b, file.asStr(), text.asStr())
     return
   }
@@ -138,12 +143,13 @@ fn compileFixture(b: &Bench, suite: &Suite, name: str) {
   var from = concat(b.a, [_]str { b.tests.asStr(), "/", suite.fixtures, name }[..])
   var source = expectOk(fs.readFile(b.a, from.asStr()))
   var lang = match specifiers.langOf(name) { .Some(l) => l, .None => { return } }
-  var specifier = concat(b.a, [_]str { "./", helper.FILE_NAME }[..])
   match compileSource(b.a, {
     .source = source.asStr(),
     .lang = lang,
-    .opts = { .helper = true, .relaxedScheduling = suite.relaxedScheduling },
-    .helperSpecifier = specifier.asStr(),
+    .opts = {
+      .helper = true, .relaxedScheduling = suite.relaxedScheduling, .untracedErrors = suite.untracedErrors
+    },
+    .helperDir = "./",
   }) {
     .Ok(made) => {
       var to = concat(b.a, [_]str { COMPILED, suite.name }[..])
@@ -297,7 +303,8 @@ test "compiled programs print the same and exit alike" {
   for (var i = 0usize; i < SUITES.len; i++) {
     var suite = &SUITES[i]
     var files = filesIn(&b, suite)
-    writeHelper(&b, suite)
+    writeHelper(&b, suite, .Runtime)
+    if (suite.untracedErrors) writeHelper(&b, suite, .Untraced)
     for (var k = 0usize; k < files.len(); k++) compileFixture(&b, suite, files.at(k).asStr())
     if (suite.isolated) startApart(&mut b, suite, &files)
     else startTogether(&mut b, suite, &files)

@@ -16,6 +16,8 @@ pub struct Options {
   /// Also apply rewrites that keep results but move the points where long
   /// running fibers yield to each other.
   pub relaxedScheduling: bool,
+  /// Error classes of the file record no stack trace.
+  pub untracedErrors: bool,
   /// The output is a CommonJS module.
   pub commonJs: bool,
   /// No rewrite is known to be right with the version of effect the file imports, so it only loses its types.
