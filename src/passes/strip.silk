@@ -242,6 +242,11 @@ test "strip emits enums, namespaces and parameter properties" {
       .expected = "var E; (function (E) { E[E[\"A\"] = 0] = \"A\"; E[E[\"B\"] = E.A | 2] = \"B\"; E[E[\"C\"] = 3] = \"C\"; E[\"S\"] = \"s\"; E[E[\"F\"] = 1.5] = \"F\"; E[E[\"G\"] = E[\"F\"] + 1] = \"G\"; })(E || (E = {}));",
     },
     {
+      .name = "constant enum",
+      .source = "const enum E { A, B = -1, S = \"s\", T = S }\nx = [E.A!.b, E.B ** y, E[\"S\"], E.T]",
+      .expected = "var E; (function (E) { E[E[\"A\"] = 0] = \"A\"; E[E[\"B\"] = -1] = \"B\"; E[\"S\"] = \"s\"; E[\"T\"] = E.S; })(E || (E = {}));\nx = [(0).b, (-1) ** y, \"s\", E.T]",
+    },
+    {
       .name = "merged enum",
       .source = "export enum E { A = 1 }\nexport enum E { B = A }",
       .expected = "export var E; (function (E) { E[E[\"A\"] = 1] = \"A\"; })(E || (E = {}));\n;(function (E) { E[E[\"B\"] = E.A] = \"B\"; })(E || (E = {}));",

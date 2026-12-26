@@ -108,6 +108,47 @@ fn isZero(v: Value) -> bool {
   }
 }
 
+fn putInt(cx: &Cx, frag: &mut Frag, n: i64) {
+  var digits = ByteBuf.new(cx.alloc)
+  if (n < 0) put(&mut digits, "-")
+  putNum(&mut digits, @cast<u64>(n < 0 ? -n : n))
+  frag.str(digits.asStr())
+}
+
+/// A member of the value of `id` is read: `(1).toFixed()`.
+fn isObject(cx: &Cx, id: NodeId) -> bool {
+  var up = cx.scopes.parent(id)
+  while (Type.isVariant(cx.ast.node(up), .TsAs)) up = cx.scopes.parent(up)
+  return Type.isVariant(cx.ast.node(up), .Member)
+}
+
+/// `E.A` of a `const enum` becomes the integer or string written there, as with `tsc`, so that
+/// bundlers can decide conditions with it.
+fn inlineMember(cx: &mut Cx, known: &Declarations, id: NodeId, object: NodeId, key: NodeId, constants: &mut Constants) {
+  var member = known.memberOf(cx, object, key)
+  if (member == NONE) return
+  var isConst = match cx.ast.node(cx.scopes.parent(member)) {
+    .TsEnum { isConst: is, .. } => is,
+    _ => false,
+  }
+  if (!isConst) return
+  var frag = cx.frag()
+  match constants.member(cx, member) {
+    .Int(n) => {
+      putInt(cx, &mut frag, n)
+      _ = cx.rw.replace(id, n < 0 || isObject(cx, id) ? .Unary : .Primary, frag)
+    },
+    .Str { .. } => {
+      if let .TsEnumMember { init, .. } = cx.ast.node(member) {
+        if (!Type.isVariant(cx.ast.node(init), .Str)) return
+        frag.str(cx.text(init))
+        _ = cx.rw.replace(id, .Primary, frag)
+      }
+    },
+    .Unknown | .Num => {},
+  }
+}
+
 /// Appends the key of an enum member as an expression.
 fn memberKey(cx: &Cx, frag: &mut Frag, key: NodeId) {
   if let .Name = cx.ast.node(key) {
@@ -141,6 +182,13 @@ impl Containers {
       }
     }
     var constants = Constants.new(cx.alloc, known)
+    for (var i = 0u32; i < cx.ast.len(); i++) {
+      match cx.ast.node(i) {
+        .Member { object, property, .. } => { inlineMember(cx, known, i, object, property, &mut constants) },
+        .Index { object, index, .. } => { inlineMember(cx, known, i, object, index, &mut constants) },
+        _ => {},
+      }
+    }
     for (var i = 0usize; i < self.nodes.len(); i++) self.container(cx, known, *self.nodes.at(i), &mut constants)
   }
 
@@ -319,12 +367,7 @@ impl Containers {
   /// The value of a member without an initialiser: one more than the previous.
   fn autoValue(self: &Self, cx: &Cx, frag: &mut Frag, id: NodeId, members: List, i: u32, value: Value) {
     match value {
-      .Int(n) => {
-        var digits = ByteBuf.new(cx.alloc)
-        if (n < 0) put(&mut digits, "-")
-        putNum(&mut digits, @cast<u64>(n < 0 ? -n : n))
-        frag.str(digits.asStr())
-      },
+      .Int(n) => { putInt(cx, frag, n) },
       .Num => {
         self.param(cx, frag, id)
         frag.str("[")

@@ -295,9 +295,7 @@ impl<'a> Constants<'a> {
 
   /// `E.A` or `E["A"]` for an enum E of this file, which may be in a namespace.
   fn enumMember(self: &mut Self, cx: &Cx, object: NodeId, key: NodeId) -> Value {
-    var owner = self.known.container(cx, object)
-    if (owner == NONE) return .Unknown
-    var member = self.known.member(cx, owner, key)
+    var member = self.known.memberOf(cx, object, key)
     return member == NONE ? .Unknown : named(self.member(cx, member))
   }
 }

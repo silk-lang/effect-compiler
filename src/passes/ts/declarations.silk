@@ -184,6 +184,12 @@ impl Declarations {
     return NONE
   }
 
+  /// The member that `E.key` names for an enum E, or NONE.
+  pub fn memberOf(self: &Self, cx: &Cx, object: NodeId, key: NodeId) -> NodeId {
+    var owner = self.container(cx, object)
+    return owner == NONE ? NONE : self.member(cx, owner, key)
+  }
+
   /// Whether a statement of `block` gives `symbol` a run-time value.
   pub fn declares(self: &Self, block: NodeId, symbol: SymbolId) -> bool {
     var place: Place = { block, symbol }
