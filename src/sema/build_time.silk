@@ -1,0 +1,218 @@
+//! Conditions a bundler can decide while it builds.
+//!
+//! ```js
+//! if (process.env.DEV === "1") yield* load(() => import("./dev-server.js"))
+//! ```
+//!
+//! With `process.env.DEV` defined as `"0"`, bundlers drop the branch before they look for the
+//! module. They only do so while the branch is a branch: not when its statements have become a
+//! `case` of a step function, nor when code from inside of it has moved to the module.
+import std.collections.vec { Vec }
+import base.util { push }
+import sema.api { Apis, apiOf, isPrimitiveLiteral, isStableGlobal, unwrap }
+import sema.scope { Symbol, isConstant }
+import syntax.ast { BinOp, List, NONE, NodeId }
+
+enum Value : u8 {
+  Unknown,
+  Literal,
+  /// Can be a constant once names are replaced or inlined.
+  BuildTime,
+}
+
+/// Names defined by other names, as in `const isDev = env === "dev"`.
+const MAX_DEPTH: u32 = 16
+
+fn valueOf(x: &Apis, id: NodeId, depth: u32) -> Value
+fn valueOfCallee(x: &Apis, callee: NodeId, depth: u32) -> Value
+fn valueOfBinary(x: &Apis, op: BinOp, left: NodeId, right: NodeId, depth: u32) -> Value
+
+fn both(a: Value, b: Value) -> Value {
+  if (a == .Unknown || b == .Unknown) return .Unknown
+  return a == .BuildTime ? a : b
+}
+
+fn allOf(x: &Apis, list: List, depth: u32) -> Value {
+  var value = Value.Literal
+  for (var i = 0u32; i < list.len; i++) value = both(value, valueOf(x, x.ast.item(list, i), depth))
+  return value
+}
+
+/// The initial value of `const name = value`, or NONE.
+fn initialValue(x: &Apis, s: &Symbol) -> NodeId {
+  if (s.decl == NONE) return NONE
+  return match x.ast.node(s.decl) {
+    .Declarator { target, init, .. } => target == s.name ? init : NONE,
+    _ => NONE,
+  }
+}
+
+fn isNamespace(x: &Apis, s: &Symbol) -> bool {
+  if (s.kind != .Import) return false
+  return match x.ast.node(s.decl) {
+    .Import { namespace, .. } => namespace == s.name,
+    _ => false,
+  }
+}
+
+fn valueOfName(x: &Apis, id: NodeId, depth: u32) -> Value {
+  var sym = x.scopes.symbol(id)
+  if (sym == NONE) return .Unknown
+  var s = x.scopes.info(sym)
+  if (s.kind == .Unresolved) return isStableGlobal(x, id) ? .Literal : .BuildTime
+  // Bundlers inline constants of other modules. This file cannot tell which are.
+  if (s.kind == .Import) return isNamespace(x, &s) ? .Unknown : .BuildTime
+  if (!isConstant(x.scopes, sym)) return .Unknown
+  var init = initialValue(x, &s)
+  return init != NONE && valueOf(x, init, depth) != .Unknown ? .BuildTime : .Unknown
+}
+
+/// `process.env.X`, `import.meta.env.X`, `Bun.env.X` and members of a namespace import.
+fn isDefinedMember(x: &Apis, id: NodeId) -> bool {
+  var at = id
+  while (true) {
+    match x.ast.node(at) {
+      .Member { object, .. } => { at = unwrap(x.ast, object) },
+      .Index { object, index, .. } => {
+        if (!isPrimitiveLiteral(x.ast, index)) return false
+        at = unwrap(x.ast, object)
+      },
+      .ImportMeta => { return true },
+      .Ident => {
+        var sym = x.scopes.symbol(at)
+        if (sym == NONE) return false
+        var s = x.scopes.info(sym)
+        if (s.kind == .Unresolved) return !isStableGlobal(x, at)
+        return isNamespace(x, &s)
+      },
+      _ => { return false },
+    }
+  }
+}
+
+fn valueOf(x: &Apis, id: NodeId, depth: u32) -> Value {
+  if (depth == 0) return .Unknown
+  var at = unwrap(x.ast, id)
+  if (isPrimitiveLiteral(x.ast, at)) return .Literal
+  if let .Some(_) = apiOf(x, at) { return .Unknown }
+  var d = depth - 1
+  return match x.ast.node(at) {
+    .Ident => valueOfName(x, at, d),
+    .Member { .. } | .Index { .. } => isDefinedMember(x, at) ? .BuildTime : .Unknown,
+    .Unary { op, arg } => op == .Delete ? .Unknown : valueOf(x, arg, d),
+    .Template { exprs, .. } => allOf(x, exprs, d),
+    .Binary { op, left, right } => valueOfBinary(x, op, left, right, d),
+    .Cond { test, then, other } => both(valueOf(x, test, d), both(valueOf(x, then, d), valueOf(x, other, d))),
+    // `Boolean(DEV)`, `MODE.startsWith("dev")`
+    .Call { callee, args, .. } => both(valueOfCallee(x, unwrap(x.ast, callee), d), allOf(x, args, d)),
+    _ => .Unknown,
+  }
+}
+
+fn valueOfCallee(x: &Apis, callee: NodeId, depth: u32) -> Value {
+  return match x.ast.node(callee) {
+    .Ident => isStableGlobal(x, callee) ? .Literal : .Unknown,
+    .Member { object, .. } => valueOf(x, object, depth),
+    _ => .Unknown,
+  }
+}
+
+fn valueOfBinary(x: &Apis, op: BinOp, left: NodeId, right: NodeId, depth: u32) -> Value {
+  var a = valueOf(x, left, depth)
+  // `DEV && x` and `x && DEV` are false whenever DEV is.
+  if (op == .And || op == .Or) {
+    var b = valueOf(x, right, depth)
+    return a == .BuildTime || b == .BuildTime ? .BuildTime : both(a, b)
+  }
+  if (op == .Nullish) return a
+  return both(a, valueOf(x, right, depth))
+}
+
+/// A bundler may know the truth of `id`.
+pub fn isBuildTime(x: &Apis, id: NodeId) -> bool {
+  return id != NONE && valueOf(x, id, MAX_DEPTH) == .BuildTime
+}
+
+/// The condition of a statement or expression that skips a part of itself, or NONE.
+pub fn conditionOf(x: &Apis, id: NodeId) -> NodeId {
+  return match x.ast.node(id) {
+    .If { test, .. } => test,
+    .Cond { test, .. } => test,
+    .While { test, .. } => test,
+    .For { test, .. } => test,
+    .Switch { disc, .. } => disc,
+    .Binary { op, left, .. } => op == .And || op == .Or || op == .Nullish ? left : NONE,
+    _ => NONE,
+  }
+}
+
+/// A `return`, `throw` or jump of the function around `id` in the statement `id`, after which a
+/// bundler may drop the statements that follow.
+pub fn canLeave(x: &Apis, id: NodeId) -> bool {
+  var stack = Vec<NodeId>.new(x.alloc)
+  push<NodeId>(&mut stack, id)
+  while (true) {
+    var at = match stack.pop() {
+      .Some(top) => top,
+      .None => { return false },
+    }
+    if (at == NONE) continue
+    match x.ast.node(at) {
+      .Return { .. } | .Throw { .. } | .Break { .. } | .Continue { .. } => { return true },
+      .Func { .. } | .Class { .. } => {},
+      _ => { x.ast.children(at, &mut stack) },
+    }
+  }
+}
+
+fn loadsModule(x: &Apis, id: NodeId) -> bool {
+  return match x.ast.node(id) {
+    .ImportCall { .. } => true,
+    .Call { callee, .. } => Type.isVariant(x.ast.node(callee), .Ident) && x.ast.text(x.src, callee) == "require",
+    _ => false,
+  }
+}
+
+/// `id` contains an `import()` or `require()`, which a bundler has to find a module for.
+fn containsLoad(x: &Apis, id: NodeId) -> bool {
+  var stack = Vec<NodeId>.new(x.alloc)
+  push<NodeId>(&mut stack, id)
+  while (true) {
+    var at = match stack.pop() {
+      .Some(top) => top,
+      .None => { return false },
+    }
+    if (at == NONE) continue
+    if (loadsModule(x, at)) return true
+    x.ast.children(at, &mut stack)
+  }
+}
+
+/// A statement of the list before `child` may leave the list for good.
+fn follows(x: &Apis, list: List, child: NodeId) -> bool {
+  for (var i = 0u32; i < list.len; i++) {
+    var at = x.ast.item(list, i)
+    if (at == child) return false
+    if (Type.isVariant(x.ast.node(at), .If) && isBuildTime(x, conditionOf(x, at)) && canLeave(x, at)) return true
+  }
+  return false
+}
+
+/// `id` loads modules, and a bundler may drop it from where it is. Moved to another place
+/// it would stay, and the bundler would have to find the modules.
+pub fn isDroppableLoad(x: &Apis, id: NodeId) -> bool {
+  if (!containsLoad(x, id)) return false
+  var child = id
+  for (var at = x.scopes.parent(id); at != NONE; at = x.scopes.parent(at)) {
+    var test = conditionOf(x, at)
+    if (test != NONE && test != child && isBuildTime(x, test)) return true
+    var isAfterExit = match x.ast.node(at) {
+      .Block { body } => follows(x, body, child),
+      .Case { body, .. } => follows(x, body, child),
+      _ => false,
+    }
+    if (isAfterExit) return true
+    child = at
+  }
+  return false
+}

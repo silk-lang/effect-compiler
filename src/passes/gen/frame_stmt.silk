@@ -6,6 +6,7 @@ import passes.gen.frame_expr {
   condition, core, endsInCall, isAnonymous, isOperandCall, lower, lowerEffect, operandCode
 }
 import passes.gen.frame_ir { Body, CellId, Code, LabelId, LateExit, Loop, Part, Target }
+import sema.build_time { canLeave, conditionOf, isBuildTime }
 import sema.scope { contains, isConstant }
 import syntax.ast { List, NONE, NodeId, VarKind }
 
@@ -962,6 +963,39 @@ fn statement(b: &mut Body, id: NodeId) {
   }
 }
 
+// ---- branches bundlers may drop
+/// A part of `id` other than its condition contains a yield.
+fn isHotBeside(b: &Body, id: NodeId, test: NodeId) -> bool {
+  if (!b.isHot(id)) return false
+  var parts = Vec<NodeId>.new(b.alloc)
+  b.ast.children(id, &mut parts)
+  for (var i = 0usize; i < parts.len(); i++) {
+    if (*parts.at(i) != test && b.isHot(*parts.at(i))) return true
+  }
+  return false
+}
+
+/// A yield or a way past one depends on a condition bundlers can decide. In a step function
+/// the branch would stay, and so would what it imports. See `sema.build_time`.
+fn hasDroppableYield(b: &Body) -> bool {
+  var stack = Vec<NodeId>.new(b.alloc)
+  b.ast.children(b.func, &mut stack)
+  while (true) {
+    var id = match stack.pop() {
+      .Some(top) => top,
+      .None => { return false },
+    }
+    if (id == NONE || Type.isVariant(b.ast.node(id), .Func)) continue
+    var test = conditionOf(b.apis, id)
+    if (test != NONE) {
+      var isStatement = Type.isVariant(b.ast.node(id), .If)
+      var matters = isHotBeside(b, id, test) || (isStatement && canLeave(b.apis, id))
+      if (matters && isBuildTime(b.apis, test)) return true
+    }
+    b.ast.children(id, &mut stack)
+  }
+}
+
 // ---- the whole function
 /// Marks the nodes around every yield of the generator itself.
 pub fn findYields(b: &mut Body) {
@@ -1037,6 +1071,10 @@ fn isSimple(b: &Body, params: &Vec<NodeId>) -> bool {
 /// Lowers the body. Parameter `i` is initial value `firstParam + i`. If `options`
 /// is not NONE, `this` comes from the `self` of that initial value.
 pub fn lowerFunction(b: &mut Body, params: &Vec<NodeId>, firstParam: u32, options: u32) {
+  if (hasDroppableYield(b)) {
+    b.fail("a yield in a branch that bundlers may drop")
+    return
+  }
   var top = b.openRegion(.Scope, NONE)
   if (options != NONE) {
     b.self = b.receiver(NONE)

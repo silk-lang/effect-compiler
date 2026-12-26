@@ -10,6 +10,7 @@ import passes.cx { Cx }
 import sema.api {
   ApiCall, callOf, hasSpread, isApi, isHarmless, isYieldable, lastNamed, previousNamed, unwrap
 }
+import sema.build_time { isDroppableLoad }
 import sema.scope { FuncFacts, Symbol, SymbolId, captures, contains, factsOf, isConstant, isInitialized }
 import syntax.ast { FN_ASYNC, FN_GENERATOR, List, MEMBER_COMPUTED, NONE, NodeId }
 test import sema.api
@@ -250,6 +251,7 @@ fn problem(cx: &Cx, func: NodeId, facts: &FuncFacts, names: &Vec<SymbolId>) -> s
 fn anchorOf(cx: &Cx, func: NodeId, facts: &FuncFacts, names: &Vec<SymbolId>) -> str<'static> {
   if (facts.usesPrivateName) return "uses a #private name"
   if (inNamespace(cx, func)) return "inside a TypeScript namespace"
+  if (isDroppableLoad(cx.apis, func)) return "loads a module in a branch that bundlers may drop"
   for (var i = 0usize; i < names.len(); i++) {
     var reason = captureProblem(cx, func, *names.at(i))
     if (reason.len > 0) return reason
@@ -530,7 +532,7 @@ pub fn install(cx: &mut Cx, site: &Site, sig: &Signature, effect: &Frag, locals:
 
 test "reasons a generator has to stay where it is" {
   var a = testAlloc()
-  var cases: [12][2]str = {
+  var cases: [13][2]str = {
     {
       "(x) => { const y = 1; return Effect.gen(function*() { return x + y }) }",
       ""
@@ -579,8 +581,12 @@ test "reasons a generator has to stay where it is" {
       "(n) => Effect.fn(n)(function*() {})",
       "the first argument of Effect.fn is not known to be a name or options"
     },
+    {
+      "() => DEV ? Effect.gen(function*() { return yield* load(() => import('x')) }) : 1",
+      "loads a module in a branch that bundlers may drop"
+    },
   }
-  for (var i = 0usize; i < 12; i++) {
+  for (var i = 0usize; i < 13; i++) {
     var src = ByteBuf.new(a)
     put(&mut src, "import { Effect } from \"effect\"\nexport default ")
     put(&mut src, cases[i][0])

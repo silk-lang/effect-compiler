@@ -14,7 +14,7 @@ source -> syntax.parser -> sema.scope -> sema.api -> passes.* -> emit.printer ->
 | --- | --- | --- |
 | `base` | `util` | Allocation wrappers that abort on out-of-memory |
 | `syntax` | `lexer`, `trivia`, `ident`, `ast`, `parser` | Lossless, immutable tree. Erasable TypeScript is one `Erase` leaf |
-| `sema` | `scope`, `members`, `api`, `values` | Name resolution, captures, facts about effect's API, what an expression can do or be |
+| `sema` | `scope`, `members`, `api`, `values`, `build_time` | Name resolution, captures, facts about effect's API, what an expression can do or be, which conditions bundlers decide |
 | `emit` | `rewrite`, `printer`, `sourcemap` | Fragments and where they go. Copies source verbatim, applying them |
 | `passes` | `cx`, `gen/*`, `inline`, `match_`, `option`, `hoist`, `fuse*`, `pipe`, `pipe_shared`, `untraced`, `strip`, `ts/*` | Register fragments in `Rewrites`; never edit the tree |
 | `runtime` | `helper` | Text of the JavaScript modules that output imports: `$fx`, and `untraced` for error classes |
@@ -70,7 +70,7 @@ see "Fusion".
    another construct a frame does not support.
 3. Unchanged.
 
-A generator that breaks L1 or L2, uses a `#private` name or stands in a TypeScript namespace is compiled where it is. Its
+A generator that breaks L1, L2 or L6, uses a `#private` name or stands in a TypeScript namespace is compiled where it is. Its
 step is a closure created with the frame, or once per definition for `Effect.fn` and `Effect.fnUntraced`, and nothing
 captured goes into slots. If no frame is possible there, an `Effect.gen` without parameters runs on the driver in place
 and the others stay unchanged.
@@ -85,6 +85,10 @@ Rules for moving a body to module level (L) and building a frame (F):
 - **L4** module-level names are referenced directly, never passed: imports are live.
 - **L5** `this` is `undefined` in `Effect.gen`, read from the options object at run time in its `self` form,
   and the receiver of the call for `fn` and `fnUntraced`.
+- **L6** code with an `import()` or `require()` does not leave a branch that a bundler may drop, as with `process.env.DEV`
+  defined to a constant. esbuild and Bun look for the module before they remove unused functions, so one that is only
+  there in development would break the build. `sema.build_time` decides which conditions those are: environment
+  variables, `import.meta`, undeclared globals, imported names, and constants made from them.
 - **F1** no yield inside `try` or in the scope of `using`.
 - **F2** `for...of` closes its iterator on `break`, `return`, an outer `continue` and a throw in the body, but
   never when a yielded effect fails or is interrupted.
@@ -113,6 +117,8 @@ Rules for moving a body to module level (L) and building a frame (F):
 
 - **F9** an operand or result that ends in a call is stored in the step's argument before it is returned, as in
   `v = f(x); this.pc = 2; return v`. Bun would make it a tail call and lose the user's line from the trace.
+- **F10** no yield depends on a condition as in L6, nor follows a `return` that does. The branch would become a `case`,
+  which esbuild and Bun keep. A lifted generator has the branches of the source.
 
 An operand not proven to be an effect goes through `$fx.y(x)`, which handles every iterable.
 

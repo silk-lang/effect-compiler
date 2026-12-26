@@ -326,7 +326,7 @@ static if (Build.isTest) {
     },
   }
 
-  /// Bodies whose slots could be told apart from variables.
+  /// Bodies whose slots could be told apart from variables, or whose branches have to stay.
   const REFUSED: []const Case = {
     { "a caught error", "try { yield* f(p) } catch {}", "" },
     {
@@ -351,6 +351,10 @@ static if (Build.isTest) {
     },
     { "`delete` of an optional chain", "delete p?.[yield* f(p)]", "" },
     { "a disposed resource", "using a = p\nyield* f(a)", "" },
+    { "a branch a bundler may drop", "if (process.env.A === '1' && p) yield* f(p)", "" },
+    {
+      "an exit a bundler may decide", "const isA = !import.meta.env.A\nif (isA) return 1\nyield* f(p)", ""
+    },
   }
 
   fn stepOf(a: AllocRef, body: str) -> ByteBuf {
@@ -388,6 +392,6 @@ test "gen.frame stores what later steps need and leaves loops from the inside ou
   expectSteps(STEPS)
 }
 
-test "gen.frame leaves bodies alone that would notice their slots" {
+test "gen.frame leaves bodies alone that would notice their slots or lose a branch" {
   expectSteps(REFUSED)
 }
